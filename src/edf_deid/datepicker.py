@@ -18,15 +18,19 @@ class DatePicker(ttk.Frame):
     ValueError; `on_change` is called whenever the value changes."""
 
     def __init__(self, master, value: date, min_year: int, max_year: int,
-                 on_change: Callable[[], None] | None = None):
-        super().__init__(master)
+                 on_change: Callable[[], None] | None = None,
+                 icon: tk.PhotoImage | None = None):
+        super().__init__(master, style="Inner.TFrame")
         self.min_year, self.max_year = min_year, max_year
         self.on_change = on_change
         self.var = tk.StringVar(value=value.isoformat())
         self.entry = ttk.Entry(self, textvariable=self.var, width=12)
         self.entry.grid(row=0, column=0)
-        self.button = ttk.Button(self, text="Calendar ▾", command=self.open)
-        self.button.grid(row=0, column=1, padx=(6, 0))
+        if icon is not None:   # compact square button with a calendar glyph
+            self.button = ttk.Button(self, image=icon, command=self.open, style="Icon.TButton")
+        else:
+            self.button = ttk.Button(self, text="Calendar ▾", command=self.open)
+        self.button.grid(row=0, column=1, padx=(6, 0), sticky="ns")
         self.var.trace_add("write", lambda *_: self.on_change and self.on_change())
         self.entry.bind("<Alt-Down>", lambda e: self.open())
         self.popup: tk.Toplevel | None = None
@@ -72,23 +76,23 @@ class DatePicker(ttk.Frame):
         outer = ttk.Frame(top, style="Card.TFrame", padding=8)
         outer.pack(fill="both", expand=True)
 
-        head = ttk.Frame(outer)
+        head = ttk.Frame(outer, style="Inner.TFrame")
         head.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         head.columnconfigure(2, weight=1)
         for i, (txt, step) in enumerate((("«", -12), ("‹", -1))):
             ttk.Button(head, text=txt, width=2, style="Toolbutton",
                        command=lambda s=step: self._move(s)).grid(row=0, column=i)
-        self.title = ttk.Label(head, anchor="center", font="SunValleyBodyStrongFont")
+        self.title = ttk.Label(head, anchor="center", style="CardHeading.TLabel")
         self.title.grid(row=0, column=2, sticky="ew", padx=6)
         for i, (txt, step) in enumerate((("›", 1), ("»", 12))):
             ttk.Button(head, text=txt, width=2, style="Toolbutton",
                        command=lambda s=step: self._move(s)).grid(row=0, column=3 + i)
 
-        self.grid_frame = ttk.Frame(outer)
+        self.grid_frame = ttk.Frame(outer, style="Inner.TFrame")
         self.grid_frame.grid(row=1, column=0)
         for c, wd in enumerate(WEEKDAYS):
             ttk.Label(self.grid_frame, text=wd, anchor="center", width=4,
-                      font="SunValleyCaptionFont").grid(row=0, column=c, pady=(0, 2))
+                      style="CardMuted.TLabel").grid(row=0, column=c, pady=(0, 2))
         self.cells: list[ttk.Button] = []
         for r in range(6):
             for c in range(7):
@@ -152,7 +156,7 @@ class DatePicker(ttk.Frame):
                 continue
             b.grid()
             sel = date(y, m, day) == self.selected
-            b.configure(text=str(day), style="Accent.TButton" if sel else "Toolbutton",
+            b.configure(text=str(day), style="Day.Accent.TButton" if sel else "Toolbutton",
                         command=lambda d=date(y, m, day): self._pick(d))
 
     def _pick(self, d: date) -> None:

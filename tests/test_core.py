@@ -339,3 +339,27 @@ def test_malformed_annotation_record_writes_nothing(edf_factory, tmp_path):
     res = run_batch(tmp_path, Options(subject_id="S1", remove_annotations=True))
     assert res.failed and not res.ok
     assert p.read_bytes() == bytes(data)
+
+
+# --- scan / cancel --------------------------------------------------------------
+
+def test_scan_summary(edf_factory, tmp_path):
+    edf_factory("a.edf", edfplus=True)
+    edf_factory("b.edf")
+    (tmp_path / "c.edf").write_bytes(b"junk" * 100)
+    s = core.scan(find_edf_files(tmp_path, Options()))
+    assert (s.edfplus, s.plain, len(s.bad), s.valid) == (1, 1, 1, 2)
+    assert s.bad[0][0].name == "c.edf"
+
+
+def test_cancel_between_files(edf_factory, tmp_path):
+    for n in "abcd":
+        edf_factory(f"{n}.edf")
+    before = (tmp_path / "d.edf").read_bytes()
+    done = []
+    res = run_batch(tmp_path, Options(subject_id="S"),
+                    progress=lambda i, n, name: done.append(i),
+                    should_stop=lambda: len(done) >= 2)   # stop once two files are done
+    assert res.cancelled and res.total == 4
+    assert len(res.ok) == 2
+    assert (tmp_path / "d.edf").read_bytes() == before

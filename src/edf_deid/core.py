@@ -365,6 +365,8 @@ class FileResult:
 class BatchResult:
     files: list[FileResult] = field(default_factory=list)
     aborted: str | None = None
+    cancelled: bool = False
+    total: int = 0
 
     @property
     def ok(self) -> list[FileResult]:
@@ -556,9 +558,42 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
 ProgressFn = Callable[[int, int, str], None]
 
 
+@dataclass
+class ScanSummary:
+    """Quick header-only look at the selected files (used before running)."""
+    files: list[Path] = field(default_factory=list)
+    edfplus: int = 0
+    plain: int = 0
+    bad: list[tuple[Path, str]] = field(default_factory=list)
+
+    @property
+    def valid(self) -> int:
+        return self.edfplus + self.plain
+
+
+def scan(files: list[Path], should_stop: Callable[[], bool] | None = None) -> ScanSummary:
+    out = ScanSummary(files=list(files))
+    for p in files:
+        if should_stop and should_stop():
+            break
+        try:
+            h = read_header(p)
+        except (EDFFormatError, OSError) as e:
+            out.bad.append((p, str(e)))
+            continue
+        if h.is_edfplus:
+            out.edfplus += 1
+        else:
+            out.plain += 1
+    return out
+
+
 def run_batch(folder: str | os.PathLike, opts: Options,
               progress: ProgressFn | None = None,
-              files: list[Path] | None = None) -> BatchResult:
+              files: list[Path] | None = None,
+              should_stop: Callable[[], bool] | None = None) -> BatchResult:
+    """De-identify every file. `should_stop` is checked *between* files, so a
+    cancel never leaves a file half-written."""
     validate_subject_id(opts.subject_id)
     files = find_edf_files(folder, opts) if files is None else files
     items, abort = plan(files, opts)
@@ -566,8 +601,11 @@ def run_batch(folder: str | os.PathLike, opts: Options,
     if abort:
         result.aborted = abort
         return result
-    total = len(items)
+    total = result.total = len(items)
     for n, item in enumerate(items, 1):
+        if should_stop and should_stop():
+            result.cancelled = True
+            break
         if progress:
             progress(n - 1, total, item.path.name)
         if item.error:
@@ -577,6 +615,6 @@ def run_batch(folder: str | os.PathLike, opts: Options,
             result.files.append(deidentify_file(item, opts))
         except Exception as e:  # report and keep going with the other files
             result.files.append(FileResult(item.path, error=str(e)))
-    if progress:
+    if progress and not result.cancelled:
         progress(total, total, "")
     return result

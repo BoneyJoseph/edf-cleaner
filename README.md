@@ -19,6 +19,19 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 | Signal data, channel labels | Never changed. |
 | Windows file dates | Created / modified / accessed are set to the moment the file was de-identified, so they no longer hint at the recording date. |
 
+### Using the app
+
+* **Choose files:** drag a folder onto the window, or use **Import folder** (one folder, with
+  optional subfolders). **Add files** picks individual `.edf` files.
+* The **Source** card checks the headers right away: how many files, EDF+ vs EDF, and a
+  ⚠ count of files that can't be read (hover or click it for the reasons). The EDF+
+  options grey out when the selection has no EDF+ files.
+* The main button says exactly what will happen ("De-identify 12 files" / "Create 12
+  copies"). **Cancel** stops between files, so no file is left half-written.
+  **Open folder** opens the folder in Explorer.
+* Look and banner match BNEL Dicom Cleaner: light theme, sage accent, and the
+  "Research use only · Not a certified de-identification tool" banner.
+
 By default the originals are **overwritten**, after a confirmation prompt. Tick
 **Create a de-identified copy in the same folder** to keep them; you then get
 `name_deid.edf` next to each file (the original keeps its own dates).
@@ -38,9 +51,12 @@ By default the originals are **overwritten**, after a confirmation prompt. Tick
 
 ## Download (Windows)
 
-Download `BNEL-EDF-Cleaner-<version>-windows.zip` from **Releases** (or from the
-latest **Actions → Build Windows app** run). Unzip it anywhere and run
-`BNEL EDF Cleaner.exe`. Keep the whole folder together.
+Download `BNEL-EDF-Cleaner-<version>-Windows-x64.zip` from **Releases**, or from the
+latest **Actions → Build Windows app** run (kept for 3 days). The `.sha256` file next to
+it holds the checksum. Unzip it anywhere (it contains a `BNEL EDF Cleaner <version>`
+folder) and run `BNEL EDF Cleaner.exe`. Keep the whole folder together. The exe's
+Properties → Details show the version. Each build also starts the app on a Windows
+machine and saves a screenshot (artifact `windows-screenshot`).
 
 > It ships as a folder, not a single exe. A single exe has to unpack itself into
 > `%TEMP%\_MEI…` every time it starts. On managed PCs antivirus often blocks the
@@ -81,6 +97,17 @@ used, and `.gitignore` blocks `*.edf` so none can be committed by accident.
 Releases: bump `version` in `pyproject.toml` and `src/edf_deid/__init__.py`, then
 `git tag v2.x.y && git push --tags`. GitHub Actions builds the Windows zip and attaches
 it to the release.
+
+## Theme
+
+`src/edf_deid/theme.py` is a ttk theme with BNEL Dicom Cleaner's colours, radii and
+fonts (Segoe UI). The rounded controls and command icons are images rendered by
+`packaging/theme/make_theme.py` for 100/125/150/200 % display scaling:
+
+```bash
+pip install ".[icon]"
+python packaging/theme/make_theme.py
+```
 
 ## Icon
 

@@ -1,7 +1,8 @@
 name: Build Windows app
 
-# Every push to main builds a downloadable zip (Actions -> run -> Artifacts).
-# Pushing a tag like v2.0.0 also attaches the zip to a GitHub Release.
+# Every push to main builds BNEL-EDF-Cleaner-<version>-Windows-x64.zip
+# (Actions -> run -> Artifacts). Pushing a tag like v2.1.0 also attaches the zip
+# and its .sha256 to a GitHub Release. Naming follows BNEL Dicom Cleaner.
 on:
   push:
     branches: [main]
@@ -14,6 +15,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,34 +27,84 @@ jobs:
           python -m pip install --upgrade pip
           pip install . pyinstaller
 
+      - name: Read app version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (python -c "import edf_deid; print(edf_deid.__version__)").Trim()
+          if (-not $v) { throw 'version not found' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
       # --onedir (not --onefile): a one-file exe unpacks itself into
       # %TEMP%\_MEIxxxxxx on every launch and must delete it on exit. On managed
       # Windows PCs antivirus often still holds those DLLs, which causes the
       # "Failed to remove temporary directory" warning. A folder build never
       # unpacks anything, so the warning cannot happen (and it starts faster).
       - name: Build
-        run: >
-          pyinstaller --noconfirm --clean --windowed --onedir
-          --name "BNEL EDF Cleaner"
-          --icon src/edf_deid/assets/app-icon.ico
-          --collect-data sv_ttk
-          --collect-data edf_deid
-          --hidden-import darkdetect
-          packaging/launch.py
+        run: |
+          python packaging/version_info.py build/version_info.txt
+          pyinstaller --noconfirm --clean --windowed --onedir --name "BNEL EDF Cleaner" --icon src/edf_deid/assets/app-icon.ico --version-file build/version_info.txt --collect-data edf_deid --collect-all tkinterdnd2 packaging/launch.py
 
-      - name: Zip
+      - name: Package (versioned folder, zip and checksum)
+        id: pkg
         shell: pwsh
         run: |
-          $v = (python -c "import edf_deid; print(edf_deid.__version__)")
-          Compress-Archive -Path "dist/BNEL EDF Cleaner" -DestinationPath "BNEL-EDF-Cleaner-$v-windows.zip"
+          $v = "${{ steps.ver.outputs.version }}"
+          $folder = "dist/BNEL EDF Cleaner $v"
+          Rename-Item "dist/BNEL EDF Cleaner" "BNEL EDF Cleaner $v"
+          $zip = "dist/BNEL-EDF-Cleaner-$v-Windows-x64.zip"
+          Compress-Archive -Path $folder -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  BNEL-EDF-Cleaner-$v-Windows-x64.zip" | Out-File -Encoding ascii "$zip.sha256"
+          "exe=$folder/BNEL EDF Cleaner.exe" >> $env:GITHUB_OUTPUT
+
+      - name: Verify the app opens on Windows (and take a screenshot)
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "${{ steps.pkg.outputs.exe }}"
+          $info = (Get-Item $exe).VersionInfo
+          Write-Output "EXE properties: product='$($info.ProductName)' version='$($info.ProductVersion)'"
+          if ($info.ProductVersion -ne "${{ steps.ver.outputs.version }}") { throw 'EXE version does not match' }
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(40)
+            do {
+              Start-Sleep -Milliseconds 400
+              $win = @(Get-Process -Name 'BNEL EDF Cleaner' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'BNEL EDF Cleaner*' })
+            } while ($win.Count -eq 0 -and (Get-Date) -lt $deadline)
+            if ($win.Count -eq 0) { throw 'The app window did not open' }
+            Start-Sleep -Seconds 3
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            New-Item -ItemType Directory -Force screenshots | Out-Null
+            $bmp.Save("screenshots/windows-screenshot.png")
+            Write-Output 'Verified: the packaged app opens its window.'
+          } finally {
+            Get-Process -Name 'BNEL EDF Cleaner' -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; if (-not $_.WaitForExit(5000)) { $_.Kill() } }
+          }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: BNEL-EDF-Cleaner-windows
-          path: BNEL-EDF-Cleaner-*-windows.zip
+          name: BNEL-EDF-Cleaner-${{ steps.ver.outputs.version }}-Windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 3   # keeps artifact storage small once the repo is private
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-screenshot
+          path: screenshots/*.png
+          retention-days: 3
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: BNEL-EDF-Cleaner-*-windows.zip
+          files: |
+            dist/*.zip
+            dist/*.sha256

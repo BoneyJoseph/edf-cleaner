@@ -1,8 +1,10 @@
-"""Tkinter GUI with the Sun Valley (Windows 11 / Fluent) theme."""
+"""BNEL EDF Cleaner window (BNEL Dicom Cleaner look and layout)."""
 
 from __future__ import annotations
 
+import os
 import queue
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -11,20 +13,30 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import APP_NAME, CREDIT
-from .core import (MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult, Options,
-                   find_edf_files, run_batch, validate_subject_id)
+from .core import (EDF_EXTENSIONS, MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult,
+                   Options, ScanSummary, find_edf_files, run_batch, scan,
+                   validate_subject_id)
 from .datepicker import DatePicker
+from .theme import Theme
+from .widgets import ResearchBanner, Tooltip
 
+try:  # drag and drop is optional: the app works without it
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:  # pragma: no cover
+    DND_FILES = TkinterDnD = None
+
+ASSETS = Path(__file__).resolve().parent / "assets"
 DEFAULT_DATE = date(2000, 1, 1)
 SUBJECT_HINT = (f"Optional. Plain letters, digits and symbols, up to "
                 f"{MAX_SUBJECT_ID_LEN} characters.")
 DATE_HINT = "Default 2000-01-01. Every file gets this date; the start time is kept."
-PAD = 16
+
+
+def _plural(n: int, word: str, plural: str | None = None) -> str:
+    return f"{n:,} {word if n == 1 else (plural or word + 's')}"
 
 
 def _enable_hidpi() -> None:
-    """Crisp text on Windows high-DPI screens (otherwise Tk is bitmap-scaled
-    and looks blurry - a big part of the 'old app' look)."""
     if sys.platform == "win32":
         try:
             import ctypes
@@ -35,53 +47,47 @@ def _enable_hidpi() -> None:
 
 def _set_icon(root: tk.Tk) -> None:
     """Window + taskbar icon (the exe itself gets the .ico from PyInstaller)."""
-    assets = Path(__file__).resolve().parent / "assets"
     try:
         if sys.platform == "win32":
             import ctypes   # own taskbar group/icon instead of python.exe's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BNEL.EDFCleaner")
-            root.iconbitmap(default=str(assets / "app-icon.ico"))
+            root.iconbitmap(default=str(ASSETS / "app-icon.ico"))
         else:
-            imgs = [tk.PhotoImage(file=str(assets / f"app-icon-{n}.png")) for n in (16, 32, 64)]
-            imgs.append(tk.PhotoImage(file=str(assets / "app-icon.png")))
+            imgs = [tk.PhotoImage(file=str(ASSETS / f"app-icon-{n}.png")) for n in (16, 32, 64)]
             root.iconphoto(True, *imgs)
-            root._icon_refs = imgs          # keep references alive
+            root._icon_refs = imgs
     except Exception:
         pass   # an icon problem must never stop the app
 
 
-def _apply_theme(root: tk.Tk) -> str:
-    mode = "light"
+def _open_in_explorer(path: Path) -> None:
     try:
-        import darkdetect
-        mode = (darkdetect.theme() or "light").lower()
+        if sys.platform == "win32":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
     except Exception:
         pass
-    try:
-        import sv_ttk
-        sv_ttk.set_theme(mode)
-    except Exception:
-        mode = "light"
-    return mode
 
 
 class App(ttk.Frame):
     def __init__(self, root: tk.Tk):
-        super().__init__(root, padding=(PAD, PAD - 4, PAD, 8))
+        self.theme = Theme(root)
+        u = self.theme.u
+        super().__init__(root, padding=(u(12), u(10), u(12), u(4)))
         self.root = root
-        self.mode = _apply_theme(root)
-        dark = self.mode == "dark"
-        self.muted = "#a0a0a0" if dark else "#616161"
-        self.err = "#ff99a4" if dark else "#c42b1c"
-        style = ttk.Style()
-        style.configure("Muted.TLabel", foreground=self.muted, font="SunValleyCaptionFont")
-        style.configure("Error.TLabel", foreground=self.err, font="SunValleyCaptionFont")
-        style.configure("Title.TLabel", font="SunValleySubtitleFont")
-        style.configure("Section.TLabel", font="SunValleyBodyStrongFont")
 
         self.queue: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
-        self._count_job = None
+        self.stop_event = threading.Event()
+        self.scan_token = 0
+        self.summary: ScanSummary | None = None
+        self.sel_files: list[Path] | None = None     # None = folder mode
+        self._setting_path = False
+        self._scan_job = None
+        self.last_output_dir: Path | None = None
 
         self.v_folder = tk.StringVar()
         self.v_subject = tk.StringVar()
@@ -92,176 +98,399 @@ class App(ttk.Frame):
         self.v_age = tk.BooleanVar(value=False)
 
         self._build()
-        for label, text in ((self.l_count, "No folder selected"),
-                            (self.l_subject, SUBJECT_HINT), (self.l_date, DATE_HINT)):
-            self._note(label, text)          # grey from the start
         self.grid(sticky="nsew")
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
 
-        self.v_folder.trace_add("write", lambda *_: self._schedule_count())
-        self.v_recursive.trace_add("write", lambda *_: self._schedule_count())
-        self.v_copy.trace_add("write", lambda *_: self._schedule_count())
+        self.v_folder.trace_add("write", lambda *_: self._path_edited())
+        self.v_recursive.trace_add("write", lambda *_: self._schedule_scan())
+        self.v_copy.trace_add("write", lambda *_: self._schedule_scan())
         self.v_subject.trace_add("write", lambda *_: self._check_subject())
+        self._enable_drop()
+        self._refresh()
+        self._start_scan()          # shows the drop hint straight away
 
-    # --- layout ------------------------------------------------------------
-
-    def _note(self, label: ttk.Label, text: str, error: bool = False) -> None:
-        label.configure(text=text, foreground=self.err if error else self.muted)
-
-    def _card(self, row: int, title: str) -> ttk.Frame:
-        ttk.Label(self, text=title, style="Section.TLabel").grid(
-            row=row, column=0, sticky="w", pady=(12, 4))
-        card = ttk.Frame(self, style="Card.TFrame", padding=(14, 10))
-        card.grid(row=row + 1, column=0, sticky="ew")
-        card.columnconfigure(0, minsize=118)   # same label column in every card
-        card.columnconfigure(1, weight=1)
+    # ======================================================================
+    # layout
+    # ======================================================================
+    def _card(self, row: int, pady=(0, 0)) -> ttk.Frame:
+        u = self.theme.u
+        card = ttk.Frame(self, style="Card.TFrame", padding=(u(14), u(12), u(14), u(12)))
+        card.grid(row=row, column=0, sticky="ew", pady=pady)
         return card
 
     def _build(self) -> None:
-        self.columnconfigure(0, weight=1)
-        ttk.Label(self, text=APP_NAME, style="Title.TLabel").grid(
-            row=0, column=0, sticky="w")
+        t, u = self.theme, self.theme.u
+        self.columnconfigure(0, weight=1, minsize=u(756))   # natural height, fixed minimum width
 
-        # Files
-        c = self._card(2, "Files")
-        ttk.Label(c, text="Folder").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        # --- header: icon + title on the left, research banner on the right ---
+        head = ttk.Frame(self)
+        head.grid(row=0, column=0, sticky="ew", pady=(0, u(10)))
+        head.columnconfigure(1, weight=1)
+        size = min((24, 32, 48, 64), key=lambda n: abs(n - 28 * t.factor))
+        self._title_icon = tk.PhotoImage(file=str(ASSETS / f"app-icon-{size}.png"))
+        title = ttk.Frame(head)
+        title.grid(row=0, column=0, sticky="w")
+        ttk.Label(title, image=self._title_icon).grid(row=0, column=0, padx=(0, u(10)))
+        ttk.Label(title, text=APP_NAME, style="Title.TLabel").grid(row=0, column=1)
+        self.banner = ResearchBanner(head, scale=t.factor)
+        self.banner.grid(row=0, column=2, sticky="e")
+        head.bind("<Configure>", lambda e: self.banner.fit(
+            e.width - title.winfo_reqwidth() - u(24)))
+
+        # --- Source card ---
+        c = self._card(1)
+        c.columnconfigure(0, weight=1)
+        top = ttk.Frame(c, style="Inner.TFrame")
+        top.grid(row=0, column=0, sticky="ew", pady=(0, u(8)))
+        top.columnconfigure(0, weight=1)
+        ttk.Label(top, text="Source", style="CardHeading.TLabel").grid(row=0, column=0, sticky="w")
+        self.l_summary = ttk.Label(top, text="", style="CardMuted.TLabel")
+        self.l_summary.grid(row=0, column=1, sticky="e")
+        self.b_alert = ttk.Button(top, text="", image=t.icon("alert-amber"), compound="left",
+                                  style="Chip.TButton", command=self._show_bad)
+        self.b_alert.grid(row=0, column=2, sticky="e", padx=(u(8), 0))
+        self.b_alert.grid_remove()
+        Tooltip(self.b_alert, self._bad_tooltip)
+
         self.e_folder = ttk.Entry(c, textvariable=self.v_folder)
-        self.e_folder.grid(row=0, column=1, sticky="ew")
-        self.b_browse = ttk.Button(c, text="Browse…", command=self._browse)
-        self.b_browse.grid(row=0, column=2, padx=(8, 0))
-        sub = ttk.Frame(c)
-        sub.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(6, 0))
-        sub.columnconfigure(0, weight=1)
-        self.l_count = ttk.Label(sub, text="No folder selected", style="Muted.TLabel")
-        self.l_count.grid(row=0, column=0, sticky="w")
-        self.s_recursive = ttk.Checkbutton(sub, text="Include subfolders",
-                                           variable=self.v_recursive,
-                                           style="Switch.TCheckbutton")
-        self.s_recursive.grid(row=0, column=1, sticky="e")
+        self.e_folder.grid(row=1, column=0, sticky="ew")
+        low = ttk.Frame(c, style="Inner.TFrame")
+        low.grid(row=2, column=0, sticky="ew", pady=(u(6), 0))
+        low.columnconfigure(0, weight=1)
+        self.l_source = ttk.Label(low, text="", style="CardHint.TLabel")
+        self.l_source.grid(row=0, column=0, sticky="w")
+        self.k_recursive = ttk.Checkbutton(low, text="Include subfolders",
+                                           variable=self.v_recursive)
+        self.k_recursive.grid(row=0, column=1, sticky="e")
 
-        # Replacement values
-        c = self._card(4, "Replace with")
-        ttk.Label(c, text="Subject ID").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        # --- Settings card (row labels on the left, like the Dicom Cleaner) ---
+        c = self._card(2, pady=(u(12), 0))
+        c.columnconfigure(2, weight=1)
+        c.columnconfigure(0, minsize=u(104))
+        c.columnconfigure(1, minsize=u(112))
+
+        def row_label(text, row):
+            ttk.Label(c, text=text, style="RowLabel.TLabel").grid(
+                row=row, column=0, sticky="nw", pady=(u(5) if row == 0 else u(4) if row == 5 else u(11), 0))
+
+        row_label("Replace", 0)
+        ttk.Label(c, text="Subject ID", style="Card.TLabel").grid(
+            row=0, column=1, sticky="w", pady=(u(5), 0))
         self.e_subject = ttk.Entry(c, textvariable=self.v_subject)
-        self.e_subject.grid(row=0, column=1, columnspan=2, sticky="ew")
-        # hint line; shows the error in red when the entry is invalid
-        self.l_subject = ttk.Label(c, style="Muted.TLabel", text=SUBJECT_HINT)
-        self.l_subject.grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 8))
+        self.e_subject.grid(row=0, column=2, sticky="ew")
+        self.l_subject = ttk.Label(c, text=SUBJECT_HINT, style="CardHint.TLabel")
+        self.l_subject.grid(row=1, column=2, sticky="w", pady=(u(3), u(8)))
 
-        ttk.Label(c, text="Recording date").grid(row=2, column=0, sticky="w", padx=(0, 12))
+        ttk.Label(c, text="Recording date", style="Card.TLabel").grid(
+            row=2, column=1, sticky="w")
         self.date = DatePicker(c, DEFAULT_DATE, MIN_YEAR, MAX_YEAR,
-                               on_change=self._check_date)
-        self.date.grid(row=2, column=1, columnspan=2, sticky="w")
-        self.l_date = ttk.Label(c, style="Muted.TLabel", text=DATE_HINT)
-        self.l_date.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 0))
+                               on_change=self._check_date, icon=t.icon("calendar"))
+        self.date.grid(row=2, column=2, sticky="w")
+        Tooltip(self.date.button, "Pick a date")
+        self.l_date = ttk.Label(c, text=DATE_HINT, style="CardHint.TLabel")
+        self.l_date.grid(row=3, column=2, sticky="w", pady=(u(3), 0))
 
-        # Options
-        c = self._card(6, "Options")
+        ttk.Separator(c).grid(row=4, column=0, columnspan=3, sticky="ew", pady=u(12))
+
+        row_label("Output", 5)
         self.k_copy = ttk.Checkbutton(
             c, variable=self.v_copy,
             text="Create a de-identified copy in the same folder (keeps the originals)")
-        self.k_sex = ttk.Checkbutton(c, variable=self.v_sex,
-                                     text="Keep patient sex (EDF+ files)")
-        self.k_age = ttk.Checkbutton(c, variable=self.v_age,
-                                     text="Keep age at recording (EDF+ files)")
-        self.k_annot = ttk.Checkbutton(c, variable=self.v_annot,
-                                       text="Remove all EDF+ annotations")
-        for r, w in enumerate((self.k_copy, self.k_sex, self.k_age, self.k_annot)):
-            w.grid(row=r, column=0, columnspan=3, sticky="w", pady=(0 if r == 0 else 4, 0))
+        self.k_copy.grid(row=5, column=1, columnspan=2, sticky="w", pady=(u(3), 0))
 
-        # Action row
-        act = ttk.Frame(self)
-        act.grid(row=8, column=0, sticky="ew", pady=(16, 0))
-        act.columnconfigure(0, weight=1)
-        self.l_status = ttk.Label(act, text="", style="Muted.TLabel")
-        self.l_status.grid(row=0, column=0, sticky="w")
-        self.progress = ttk.Progressbar(act, mode="determinate", length=200)
-        self.b_run = ttk.Button(act, text="De-identify", style="Accent.TButton",
-                                command=self._start, width=14)
-        self.b_run.grid(row=0, column=2, sticky="e")
+        row_label("EDF+ files", 6)
+        c.grid_rowconfigure(6, pad=0)
+        plus = ttk.Frame(c, style="Inner.TFrame")
+        plus.grid(row=6, column=1, columnspan=2, sticky="w", pady=(u(10), 0))
+        self.k_sex = ttk.Checkbutton(plus, variable=self.v_sex, text="Keep patient sex")
+        self.k_age = ttk.Checkbutton(plus, variable=self.v_age, text="Keep age at recording")
+        self.k_annot = ttk.Checkbutton(plus, variable=self.v_annot, text="Remove all annotations")
+        for i, w in enumerate((self.k_sex, self.k_age, self.k_annot)):
+            w.grid(row=0, column=i, sticky="w", padx=(0, u(20)))
+        Tooltip(self.k_age, "The birthdate moves with the recording date, so the age "
+                            "stays exact. Ages of 90 and over are removed.")
+        self._plus_tip = Tooltip(plus, lambda: "This selection has no EDF+ files."
+                                 if self._no_plus() else "")
 
-        ttk.Separator(self).grid(row=9, column=0, sticky="ew", pady=(14, 6))
-        ttk.Label(self, text=CREDIT, style="Muted.TLabel").grid(
-            row=10, column=0, sticky="e")
+        # --- command row ---
+        cmd = ttk.Frame(self)
+        cmd.grid(row=3, column=0, sticky="ew", pady=(u(12), 0))
+        cmd.columnconfigure(3, weight=1)
+        def icon(kind, normal=""):   # grey icon when the button is disabled
+            return (t.icon(kind, normal), "disabled", t.icon(kind, "muted"))
 
-        self._inputs = [self.e_folder, self.b_browse, self.s_recursive, self.e_subject,
-                        self.date,
-                        self.k_copy, self.k_sex, self.k_age, self.k_annot]
+        self.b_folder = ttk.Button(cmd, text="Import folder", image=icon("folder"),
+                                   compound="left", command=self._browse_folder)
+        self.b_files = ttk.Button(cmd, text="Add files", image=icon("add"),
+                                  compound="left", command=self._browse_files)
+        self.b_open = ttk.Button(cmd, text="Open folder", image=icon("open"),
+                                 compound="left", command=self._open_folder)
+        for i, b in enumerate((self.b_folder, self.b_files, self.b_open)):
+            b.grid(row=0, column=i, padx=(0, u(8)))
+        self.b_run = ttk.Button(cmd, text="De-identify", image=icon("clean", "white"),
+                                compound="left", style="Accent.TButton", command=self._start)
+        self.b_run.grid(row=0, column=4, sticky="e")
 
-    # --- behaviour ----------------------------------------------------------
+        # --- status footer: status · progress · credit ---
+        foot = ttk.Frame(self)
+        foot.grid(row=4, column=0, sticky="ew", pady=(u(10), u(4)))
+        foot.columnconfigure(0, weight=1)
+        # width=1: long status text is clipped instead of widening the window
+        self.l_status = ttk.Label(foot, text="Ready", style="Status.TLabel", width=1)
+        self.l_status.grid(row=0, column=0, sticky="ew")
+        self.progress = ttk.Progressbar(foot, mode="determinate", length=u(170))
+        self.l_pct = ttk.Label(foot, text="", style="Status.TLabel")
+        self.b_cancel = ttk.Button(foot, text="Cancel", image=(t.icon("stop"), "disabled",
+                                   t.icon("stop", "muted")), compound="left",
+                                   style="Footer.TButton", command=self._cancel)
+        # compact status bar (as the Dicom Cleaner does in narrow windows):
+        # credit on its own line, right-aligned
+        ttk.Label(foot, text=CREDIT, style="Credit.TLabel").grid(
+            row=1, column=0, columnspan=4, sticky="e", pady=(u(4), 0))
 
+        self._inputs = [self.e_folder, self.k_recursive, self.e_subject, self.date,
+                        self.k_copy, self.k_sex, self.k_age, self.k_annot,
+                        self.b_folder, self.b_files, self.b_open]
+
+    # ======================================================================
+    # selection: folder, individual files, drag and drop
+    # ======================================================================
+    def _set_path_text(self, text: str) -> None:
+        self._setting_path = True
+        self.v_folder.set(text)
+        self._setting_path = False
+
+    def _path_edited(self) -> None:
+        if not self._setting_path:
+            self.sel_files = None          # typing a path means folder mode again
+        self._schedule_scan()
+
+    def _browse_folder(self) -> None:
+        folder = filedialog.askdirectory(parent=self.root, title="Folder with EDF files")
+        if folder:
+            self.sel_files = None
+            self._set_path_text(str(Path(folder)))
+            self._schedule_scan()
+
+    def _browse_files(self) -> None:
+        names = filedialog.askopenfilenames(
+            parent=self.root, title="EDF files",
+            filetypes=[("EDF files", "*.edf *.EDF"), ("All files", "*.*")])
+        if names:
+            self._use_files([Path(n) for n in names])
+
+    def _use_files(self, files: list[Path]) -> None:
+        self.sel_files = sorted(set(files))
+        self._set_path_text(str(self.sel_files[0].parent))
+        self._schedule_scan()
+
+    def _enable_drop(self) -> None:
+        self.dnd = False
+        if TkinterDnD is None:
+            return
+        try:
+            TkinterDnD._require(self.root)
+        except Exception:
+            return
+        self.dnd = True
+
+        def register(w):
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+            for child in w.winfo_children():
+                register(child)
+        register(self.root)
+
+    def _on_drop(self, event):
+        if self.worker:
+            return event.action
+        paths = [Path(p) for p in self.root.tk.splitlist(event.data)]
+        dirs = [p for p in paths if p.is_dir()]
+        edfs = [p for p in paths if p.is_file() and p.suffix.lower() in EDF_EXTENSIONS]
+        if len(dirs) == 1 and len(paths) == 1:
+            self.sel_files = None
+            self._set_path_text(str(dirs[0]))
+            self._schedule_scan()
+        elif edfs and len(edfs) == len(paths):
+            self._use_files(edfs)
+        else:
+            self._note(self.l_source, "Drop one folder, or .edf files", error=True)
+        return event.action
+
+    # ======================================================================
+    # background scan of the selection (headers only)
+    # ======================================================================
+    def _schedule_scan(self) -> None:
+        if self._scan_job:
+            self.after_cancel(self._scan_job)
+        self._scan_job = self.after(250, self._start_scan)
+
+    def _start_scan(self) -> None:
+        self._scan_job = None
+        self.scan_token += 1
+        token = self.scan_token
+        self.summary = None
+        folder = self.v_folder.get().strip()
+        if self.sel_files is None and not folder:
+            self._scan_message("Drop a folder here, or use Import folder"
+                               if self.dnd else "Use Import folder or Add files")
+            return
+        if self.sel_files is None and not Path(folder).is_dir():
+            self._scan_message("Folder not found", error=True)
+            return
+        self._scan_message("Checking files…")
+        opts = self._gather_options()
+        files = self.sel_files
+
+        def work():
+            try:
+                found = [f for f in files if f.is_file()] if files is not None \
+                    else find_edf_files(folder, opts)
+                summary = scan(found, should_stop=lambda: token != self.scan_token)
+                self.queue.put(("scan", token, summary, None))
+            except OSError as e:
+                self.queue.put(("scan", token, None, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(40, self._poll)
+
+    def _scan_message(self, text: str, error: bool = False) -> None:
+        self._note(self.l_source, text, error)
+        self.l_summary.configure(text="")
+        self.b_alert.grid_remove()
+        self._refresh()
+
+    def _scan_done(self, summary: ScanSummary | None, error: str | None) -> None:
+        if error or summary is None:
+            self._scan_message(error or "Could not read the folder", error=True)
+            return
+        self.summary = summary
+        n = len(summary.files)
+        if not n:
+            self._scan_message("No EDF files found", error=True)
+            return
+        kinds = []
+        if summary.edfplus:
+            kinds.append(f"{summary.edfplus:,} EDF+")
+        if summary.plain:
+            kinds.append(f"{summary.plain:,} EDF")
+        self.l_summary.configure(text=" · ".join([_plural(n, "file")] + kinds))
+        what = (f"{_plural(n, 'file')} selected" if self.sel_files is not None
+                else f"{_plural(n, 'EDF file')} in this folder"
+                + (" and its subfolders" if self.v_recursive.get() else ""))
+        self._note(self.l_source, what)
+        if summary.bad:
+            self.b_alert.configure(text=f"{len(summary.bad):,}")
+            self.b_alert.grid()
+        else:
+            self.b_alert.grid_remove()
+        self._refresh()
+
+    def _bad_tooltip(self) -> str:
+        if not self.summary or not self.summary.bad:
+            return ""
+        lines = [f"{_plural(len(self.summary.bad), 'file')} can't be read and will be "
+                 "skipped (left unchanged):"]
+        lines += [f"• {p.name}: {why}" for p, why in self.summary.bad[:10]]
+        if len(self.summary.bad) > 10:
+            lines.append(f"…and {len(self.summary.bad) - 10} more")
+        return "\n".join(lines)
+
+    def _show_bad(self) -> None:
+        text = self._bad_tooltip()
+        if text:
+            messagebox.showinfo(APP_NAME, text, parent=self.root)
+
+    # ======================================================================
+    # state of the controls
+    # ======================================================================
+    def _no_plus(self) -> bool:
+        s = self.summary
+        return bool(s and s.valid and not s.edfplus)
+
+    def _refresh(self) -> None:
+        busy = self.worker is not None
+        for w in self._inputs:
+            w.state(["disabled"] if busy else ["!disabled"])
+        if not busy:
+            if self._no_plus():
+                for w in (self.k_sex, self.k_age, self.k_annot):
+                    w.state(["disabled"])
+            if self.sel_files is not None:
+                self.k_recursive.state(["disabled"])
+            if not self._output_dir():
+                self.b_open.state(["disabled"])
+        n = self.summary.valid if self.summary else 0
+        if busy:
+            self.b_run.state(["disabled"])
+        elif n:
+            self.b_run.configure(text=(f"Create {_plural(n, 'copy', 'copies')}"
+                                       if self.v_copy.get()
+                                       else f"De-identify {_plural(n, 'file')}"))
+            self.b_run.state(["!disabled"])
+        else:
+            self.b_run.configure(text="De-identify")
+            self.b_run.state(["disabled"])
+
+    def _output_dir(self) -> Path | None:
+        if self.sel_files:
+            return self.sel_files[0].parent
+        p = Path(self.v_folder.get().strip()) if self.v_folder.get().strip() else None
+        return p if p and p.is_dir() else None
+
+    def _open_folder(self) -> None:
+        d = self._output_dir()
+        if d:
+            _open_in_explorer(d)
+
+    def _note(self, label: ttk.Label, text: str, error: bool = False) -> None:
+        label.configure(text=text, style="CardError.TLabel" if error else "CardHint.TLabel")
+
+    # ======================================================================
+    # validation
+    # ======================================================================
     def _gather_options(self) -> Options:
         return Options(subject_id=self.v_subject.get(), target_date=self._date(),
                        date_mode="fixed",   # only the date changes; time is kept
                        keep_sex=self.v_sex.get(), keep_age=self.v_age.get(),
                        remove_annotations=self.v_annot.get(),
-                       make_copy=self.v_copy.get(), recursive=self.v_recursive.get())
+                       make_copy=self.v_copy.get(),
+                       recursive=self.v_recursive.get() and self.sel_files is None)
 
     def _date(self) -> date:
         try:
             return self.date.get()
         except ValueError:
-            return DEFAULT_DATE   # only used for counting files; _start re-checks
+            return DEFAULT_DATE
 
     def _check_date(self) -> bool:
         try:
             self.date.get()
         except ValueError as e:
             self._note(self.l_date, str(e), error=True)
+            self.date.entry.state(["invalid"])
             return False
         self._note(self.l_date, DATE_HINT)
+        self.date.entry.state(["!invalid"])
         return True
-
-    def _browse(self) -> None:
-        folder = filedialog.askdirectory(parent=self.root, title="Folder with EDF files")
-        if folder:
-            self.v_folder.set(str(Path(folder)))
-
-    def _schedule_count(self) -> None:
-        if self._count_job:
-            self.after_cancel(self._count_job)
-        self._count_job = self.after(300, self._count)
-
-    def _count(self) -> list[Path] | None:
-        self._count_job = None
-        folder = self.v_folder.get().strip()
-        if not folder:
-            self._note(self.l_count, "No folder selected", False)
-            return None
-        p = Path(folder)
-        if not p.is_dir():
-            self._note(self.l_count, "Folder not found", True)
-            return None
-        try:
-            files = find_edf_files(p, self._gather_options())
-        except OSError as e:
-            self._note(self.l_count, str(e), True)
-            return None
-        n = len(files)
-        self._note(self.l_count,
-                   f"{n} EDF file{'s' if n != 1 else ''} found" if n else "No EDF files found",
-                   error=not n)
-        return files
 
     def _check_subject(self) -> bool:
         try:
             validate_subject_id(self.v_subject.get())
         except ValueError as e:
             self._note(self.l_subject, str(e), error=True)
+            self.e_subject.state(["invalid"])
             return False
         self._note(self.l_subject, SUBJECT_HINT)
+        self.e_subject.state(["!invalid"])
         return True
 
-    def _set_busy(self, busy: bool) -> None:
-        for w in self._inputs:
-            w.state(["disabled"] if busy else ["!disabled"])
-        self.b_run.state(["disabled"] if busy else ["!disabled"])
-        if busy:
-            self.progress.grid(row=0, column=1, padx=(0, 12))
-        else:
-            self.progress.grid_remove()
-
+    # ======================================================================
+    # run
+    # ======================================================================
     def _start(self) -> None:
         if not self._check_subject():
             self.e_subject.focus_set()
@@ -269,94 +498,146 @@ class App(ttk.Frame):
         if not self._check_date():
             self.date.entry.focus_set()
             return
-        files = self._count()
-        if not files:
-            messagebox.showwarning(APP_NAME, "Choose a folder that contains EDF files.",
-                                   parent=self.root)
-            return
         opts = self._gather_options()
+        try:
+            files = ([f for f in self.sel_files if f.is_file()] if self.sel_files is not None
+                     else find_edf_files(self.v_folder.get().strip(), opts))
+        except OSError as e:
+            messagebox.showerror(APP_NAME, str(e), parent=self.root)
+            return
+        if not files:
+            self._schedule_scan()
+            return
         if not opts.make_copy:
             ok = messagebox.askyesno(
                 APP_NAME,
-                f"This will permanently overwrite {len(files)} original "
-                f"file{'s' if len(files) != 1 else ''}.\n\nTick “Create a "
-                "de-identified copy” to keep the originals instead.\n\nContinue?",
+                f"This will permanently overwrite {_plural(len(files), 'original file')}."
+                "\n\nTick “Create a de-identified copy” to keep the originals instead."
+                "\n\nContinue?",
                 icon="warning", default="no", parent=self.root)
             if not ok:
                 return
-        self._set_busy(True)
-        self.progress.configure(maximum=len(files), value=0)
-        folder = self.v_folder.get().strip()
+        self.stop_event.clear()
+        folder = self.v_folder.get().strip() or str(files[0].parent)
+        self.last_output_dir = self._output_dir()
 
         def work():
             try:
-                res = run_batch(folder, opts, progress=lambda i, n, name:
-                                self.queue.put(("progress", i, n, name)), files=files)
+                res = run_batch(folder, opts, files=files,
+                                progress=lambda i, n, name: self.queue.put(("progress", i, n, name)),
+                                should_stop=self.stop_event.is_set)
                 self.queue.put(("done", res))
-            except Exception as e:  # never leave the GUI stuck
+            except Exception as e:  # never leave the window stuck
                 self.queue.put(("error", str(e)))
 
         self.worker = threading.Thread(target=work, daemon=True)
+        self._show_activity(True, len(files))
+        self._refresh()
         self.worker.start()
-        self.after(50, self._poll)
+        self.after(40, self._poll)
+
+    def _cancel(self) -> None:
+        self.stop_event.set()
+        self.b_cancel.state(["disabled"])
+        self.l_status.configure(text="Stopping after the current file…")
+
+    def _show_activity(self, running: bool, total: int = 0) -> None:
+        u = self.theme.u
+        if running:
+            self.progress.configure(maximum=max(total, 1), value=0)
+            self.progress.grid(row=0, column=1, padx=(u(12), u(8)))
+            self.l_pct.grid(row=0, column=2)
+            self.l_pct.configure(text=f"0 / {total:,} · 0%")
+            self.b_cancel.state(["!disabled"])
+            self.b_cancel.grid(row=0, column=3, padx=(u(8), 0))
+        else:
+            self.b_cancel.grid_remove()
 
     def _poll(self) -> None:
         try:
             while True:
                 msg = self.queue.get_nowait()
-                if msg[0] == "progress":
+                kind = msg[0]
+                if kind == "scan":
+                    _, token, summary, error = msg
+                    if token == self.scan_token:
+                        self._scan_done(summary, error)
+                elif kind == "progress":
                     _, i, n, name = msg
                     self.progress.configure(value=i, maximum=max(n, 1))
-                    self.l_status.configure(text=f"{i}/{n}  {name}")
-                elif msg[0] == "done":
+                    self.l_pct.configure(text=f"{i:,} / {n:,} · {round(100 * i / max(n, 1))}%")
+                    if not self.stop_event.is_set() and name:
+                        self.l_status.configure(text=f"De-identifying {name}")
+                elif kind == "done":
                     self._finish(msg[1])
-                    return
-                elif msg[0] == "error":
-                    self._set_busy(False)
-                    self.l_status.configure(text="")
+                elif kind == "error":
+                    self.worker = None
+                    self._show_activity(False)
+                    self._refresh()
+                    self.l_status.configure(text="Stopped by an error")
                     messagebox.showerror(APP_NAME, msg[1], parent=self.root)
-                    return
         except queue.Empty:
             pass
-        self.after(50, self._poll)
+        if self.worker is not None or self._scan_pending():
+            self.after(40, self._poll)
+
+    def _scan_pending(self) -> bool:
+        return self.summary is None and self.l_source.cget("text") == "Checking files…"
 
     def _finish(self, res: BatchResult) -> None:
-        self._set_busy(False)
         self.worker = None
+        self._show_activity(False)
+        self._refresh()
         if res.aborted:
             self.l_status.configure(text="Nothing was changed")
             messagebox.showerror(APP_NAME, res.aborted + "\n\nNothing was changed.",
                                  parent=self.root)
             return
         ok, bad = res.ok, res.failed
-        self.l_status.configure(text=f"{len(ok)} done" + (f", {len(bad)} failed" if bad else ""))
+        not_done = res.total - len(res.files)
+        verb = "copied and de-identified" if self.v_copy.get() else "de-identified"
+        parts = [f"{len(ok):,} {verb}"]
+        if bad:
+            parts.append(f"{len(bad):,} skipped")
+        if res.cancelled:
+            parts.append(f"stopped, {not_done:,} not started")
+        self.l_status.configure(text=" · ".join(parts))
+        self.progress.configure(value=len(res.files), maximum=max(res.total, 1))
+        self.l_pct.configure(text=f"{len(res.files):,} / {res.total:,} · "
+                                  f"{round(100 * len(res.files) / max(res.total, 1))}%")
+
+        lines = [f"{_plural(len(ok), 'file')} {verb}."]
+        if res.cancelled:
+            lines.append(f"\nStopped. {_plural(not_done, 'file')} were not changed.")
         kept = [f for f in ok if f.annotations_found and not f.annotations_removed]
-        lines = [f"{len(ok)} file{'s' if len(ok) != 1 else ''} de-identified."]
         if kept:
-            lines.append(f"\n{len(kept)} file(s) contain EDF+ annotations "
-                         f"({sum(f.annotations_found for f in kept)} in total), kept "
+            lines.append(f"\n{_plural(len(kept), 'file')} contain EDF+ annotations "
+                         f"({sum(f.annotations_found for f in kept):,} in total), kept "
                          "unchanged. If they were typed by hand, check them for names "
                          "before sharing.")
         removed = sum(f.annotations_removed for f in ok)
         if removed:
-            lines.append(f"\n{removed} EDF+ annotation(s) removed.")
+            lines.append(f"\n{_plural(removed, 'EDF+ annotation')} removed.")
         warned = [f for f in ok if f.warnings]
         if warned:
-            lines.append(f"\n{len(warned)} file(s) were de-identified, but:")
+            lines.append(f"\n{_plural(len(warned), 'file')} de-identified, but:")
             lines += [f"• {f.source.name}: {w}" for f in warned[:6] for w in f.warnings]
         if bad:
-            lines.append(f"\n{len(bad)} file(s) were skipped and left unchanged:")
-            lines += [f"• {f.source.name}: {f.error}" for f in bad[:12]]
-            if len(bad) > 12:
-                lines.append(f"…and {len(bad) - 12} more")
-        (messagebox.showwarning if bad else messagebox.showinfo)(
-            APP_NAME, "\n".join(lines), parent=self.root)
-        self._count()
+            lines.append(f"\n{_plural(len(bad), 'file')} skipped and left unchanged:")
+            lines += [f"• {f.source.name}: {f.error}" for f in bad[:10]]
+            if len(bad) > 10:
+                lines.append(f"…and {len(bad) - 10:,} more")
+        lines.append("\nOpen the folder now?")
+        if messagebox.askyesno(APP_NAME, "\n".join(lines), parent=self.root,
+                               icon="warning" if bad or res.cancelled else "info"):
+            if self.last_output_dir:
+                _open_in_explorer(self.last_output_dir)
+        self._schedule_scan()
 
     def on_close(self) -> None:
-        if self.worker and self.worker.is_alive():
-            messagebox.showinfo(APP_NAME, "Please wait until the current files are "
-                                "finished, so no file is left half-written.",
+        if self.worker is not None:
+            messagebox.showinfo(APP_NAME, "Please wait until the current file is finished "
+                                "(or press Cancel), so no file is left half-written.",
                                 parent=self.root)
             return
         self.root.destroy()
@@ -370,7 +651,7 @@ def main() -> None:
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
     root.update_idletasks()
-    root.minsize(max(root.winfo_reqwidth(), 600), root.winfo_reqheight())
+    root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
     root.resizable(True, False)
     root.mainloop()
 
