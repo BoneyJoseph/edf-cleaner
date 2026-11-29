@@ -629,7 +629,8 @@ class App(ttk.Frame):
                 lines.append(f"…and {len(bad) - 10:,} more")
         lines.append("\nOpen the folder now?")
         if messagebox.askyesno(APP_NAME, "\n".join(lines), parent=self.root,
-                               icon="warning" if bad or res.cancelled else "info"):
+                               icon="warning" if bad or res.cancelled else "info",
+                               default="no"):
             if self.last_output_dir:
                 _open_in_explorer(self.last_output_dir)
         self._schedule_scan()
