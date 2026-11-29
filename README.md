@@ -11,15 +11,17 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 
 | Part of the file | What happens |
 |---|---|
-| Patient field (MRN, sex, birthdate, name) | Replaced with your **Subject ID** (or `X`). EDF+ files keep the required `code sex birthdate name` layout. Optional: keep **sex** and/or **age at recording** (the birthdate is moved by the same number of days as the recording date, so the age stays exact; ages 90 and over are removed). |
+| Patient field (MRN, sex, birthdate, name) | Replaced with your **Subject ID** (or `X`). Sex and birthdate are removed (`X`) unless you tick: **Keep patient sex** and/or **Keep age at recording** (EDF+ only). Age is kept by moving the birthdate by the same number of days as the recording date, so the age stays exact but the real birthdate is hidden. Ages 90 and over are always removed. |
 | Recording field (start date, hospital code, technician, equipment) | Cleared. EDF+ files get `Startdate <new date> X X X`, as the standard requires. |
-| Start date | **Same date for every file** (default **2000-01-01**), or **shift** all files by the same number of days so the gaps between recordings are kept (e.g. a multi-night sEEG study split into several files). |
-| Start time | Kept (needed for sleep / circadian work). Optional: reset to 00:00:00. |
-| Signal data, channel labels, EDF+ annotations | **Never changed.** The app counts annotations and reminds you to check hand-typed ones before sharing. |
+| Start date | Set to **2000-01-01** (default) or the date you pick, for every file. |
+| Start time | **Kept as is.** |
+| EDF+ annotations | **Kept as is** (the app reports how many there are). Optional: **Remove all EDF+ annotations**. Record timing stamps are kept, so the file stays valid. |
+| Signal data, channel labels | Never changed. |
+| Windows file dates | Created / modified / accessed are set to the moment the file was de-identified, so they no longer hint at the recording date. |
 
 By default the originals are **overwritten**, after a confirmation prompt. Tick
 **Create a de-identified copy in the same folder** to keep them; you then get
-`name_deid.edf` next to each file.
+`name_deid.edf` next to each file (the original keeps its own dates).
 
 ### Safety checks (new in v2)
 
@@ -31,6 +33,8 @@ By default the originals are **overwritten**, after a confirmation prompt. Tick
   written.
 * After writing, the header is read back and compared byte by byte.
 * Copies are written to `*.part` first and renamed only when complete.
+* When removing annotations, every record is checked before the first byte is written,
+  so a malformed file is skipped rather than left half-cleaned.
 
 ## Download (Windows)
 
@@ -54,13 +58,14 @@ edf-deid FOLDER --help      # command line
 Command-line example (dry run first, nothing is written):
 
 ```bash
-edf-deid "D:/study/P07" -s P07 --shift -d 2000-01-01 --dry-run
-edf-deid "D:/study/P07" -s P07 --shift -d 2000-01-01 --copy
+edf-deid "D:/study/P07" -s P07 -d 2000-01-01 --dry-run
+edf-deid "D:/study/P07" -s P07 -d 2000-01-01 --keep-sex --keep-age
 ```
 
-Options: `--shift`, `--clear-time`, `--keep-sex`, `--keep-age`, `--copy`,
-`--recursive`, `--dry-run`, `-y` (skip the overwrite prompt). The command line also has
-`--remove-annotations`, for scripted pipelines only.
+Same options as the app: `--keep-sex`, `--keep-age`, `--remove-annotations`, `--copy`,
+`--recursive`, plus `--dry-run` and `-y` (skip the overwrite prompt). Command line
+only, for special cases: `--shift` (move all files by the same number of days so the
+gaps between recordings are kept) and `--clear-time`.
 
 ## Development
 
@@ -88,5 +93,5 @@ it to the release.
 3. It didn't check that a `.edf` file really was EDF before overwriting it.
 4. It wrote blank patient/recording fields into EDF+ files, which breaks the EDF+
    standard.
-5. Every file got the same date, which erased the gaps between recordings.
+5. It left the original creation date on overwritten files.
 6. The calendar allowed years up to 2199, but EDF stores a 2-digit year (1985–2084).

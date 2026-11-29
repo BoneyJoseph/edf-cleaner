@@ -16,6 +16,8 @@ from .core import (MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult, Options,
 from .datepicker import DatePicker
 
 DEFAULT_DATE = date(2000, 1, 1)
+DATE_HINT = ("Default 2000-01-01. Every file gets this date; "
+             "the start time is kept.")
 PAD = 16
 
 
@@ -65,10 +67,9 @@ class App(ttk.Frame):
 
         self.v_folder = tk.StringVar()
         self.v_subject = tk.StringVar()
-        self.v_mode = tk.StringVar(value="fixed")
         self.v_recursive = tk.BooleanVar(value=False)
         self.v_copy = tk.BooleanVar(value=False)
-        self.v_cleartime = tk.BooleanVar(value=False)
+        self.v_annot = tk.BooleanVar(value=False)
         self.v_sex = tk.BooleanVar(value=False)
         self.v_age = tk.BooleanVar(value=False)
 
@@ -136,44 +137,37 @@ class App(ttk.Frame):
         self.date = DatePicker(c, DEFAULT_DATE, MIN_YEAR, MAX_YEAR,
                                on_change=self._check_date)
         self.date.grid(row=2, column=1, columnspan=2, sticky="w")
-        self.l_date = ttk.Label(c, style="Muted.TLabel",
-                                text="Default 2000-01-01. Type a date or pick one.")
+        self.l_date = ttk.Label(c, style="Muted.TLabel", text=DATE_HINT)
         self.l_date.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 0))
-
-        modes = ttk.Frame(c)
-        modes.grid(row=4, column=1, columnspan=2, sticky="w", pady=(8, 0))
-        self.r_fixed = ttk.Radiobutton(modes, text="Same date for every file",
-                                       value="fixed", variable=self.v_mode)
-        self.r_shift = ttk.Radiobutton(
-            modes, value="shift", variable=self.v_mode,
-            text="Shift dates, keeping the gaps between files")
-        self.r_fixed.grid(row=0, column=0, sticky="w")
-        self.r_shift.grid(row=1, column=0, sticky="w", pady=(2, 0))
-        ttk.Label(modes, style="Muted.TLabel",
-                  text="The earliest file gets this date; the others keep "
-                       "their spacing.").grid(
-            row=2, column=0, sticky="w", padx=(28, 0))
 
         # Options
         c = self._card(6, "Options")
         self.k_copy = ttk.Checkbutton(
             c, variable=self.v_copy,
             text="Create a de-identified copy in the same folder (keeps the originals)")
-        self.k_time = ttk.Checkbutton(c, variable=self.v_cleartime,
-                                      text="Reset start time to 00:00:00")
         self.k_sex = ttk.Checkbutton(c, variable=self.v_sex,
                                      text="Keep patient sex (EDF+ files)")
         self.k_age = ttk.Checkbutton(c, variable=self.v_age,
                                      text="Keep age at recording (EDF+ files)")
-        for i, w in enumerate((self.k_copy, self.k_time, self.k_sex, self.k_age)):
-            w.grid(row=i, column=0, columnspan=3, sticky="w", pady=(0 if i == 0 else 4, 0))
+        self.k_annot = ttk.Checkbutton(c, variable=self.v_annot,
+                                       text="Remove all EDF+ annotations")
+        rows = [(self.k_copy, None),
+                (self.k_sex, None),
+                (self.k_age, "The birthdate moves with the recording date, so the "
+                             "age stays exact; ages of 90 and over are removed."),
+                (self.k_annot, "Off: annotations are kept exactly as they are.")]
+        r = 0
+        for w, hint in rows:
+            w.grid(row=r, column=0, columnspan=3, sticky="w", pady=(0 if r == 0 else 4, 0))
+            r += 1
+            if hint:
+                ttk.Label(c, style="Muted.TLabel", text=hint).grid(
+                    row=r, column=0, columnspan=3, sticky="w", padx=(28, 0))
+                r += 1
         ttk.Label(c, style="Muted.TLabel",
-                  text="Age is kept by moving the birthdate along with the recording "
-                       "date; ages of 90 and over are removed.").grid(
-            row=4, column=0, columnspan=3, sticky="w", padx=(28, 0))
-        ttk.Label(c, style="Muted.TLabel",
-                  text="EDF+ annotations and signal data are never changed.").grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
+                  text="Signal data is never changed. Output files are dated with the "
+                       "time they were de-identified.").grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         # Action row
         act = ttk.Frame(self)
@@ -192,15 +186,15 @@ class App(ttk.Frame):
 
         self._inputs = [self.e_folder, self.b_browse, self.s_recursive, self.e_subject,
                         self.date,
-                        self.r_fixed, self.r_shift, self.k_copy, self.k_time,
-                        self.k_sex, self.k_age]
+                        self.k_copy, self.k_sex, self.k_age, self.k_annot]
 
     # --- behaviour ----------------------------------------------------------
 
     def _gather_options(self) -> Options:
         return Options(subject_id=self.v_subject.get(), target_date=self._date(),
-                       date_mode=self.v_mode.get(), clear_time=self.v_cleartime.get(),
+                       date_mode="fixed",   # only the date changes; time is kept
                        keep_sex=self.v_sex.get(), keep_age=self.v_age.get(),
+                       remove_annotations=self.v_annot.get(),
                        make_copy=self.v_copy.get(), recursive=self.v_recursive.get())
 
     def _date(self) -> date:
@@ -215,7 +209,7 @@ class App(ttk.Frame):
         except ValueError as e:
             self._note(self.l_date, str(e), error=True)
             return False
-        self._note(self.l_date, "Default 2000-01-01. Type a date or pick one.")
+        self._note(self.l_date, DATE_HINT)
         return True
 
     def _browse(self) -> None:
@@ -336,13 +330,20 @@ class App(ttk.Frame):
             return
         ok, bad = res.ok, res.failed
         self.l_status.configure(text=f"{len(ok)} done" + (f", {len(bad)} failed" if bad else ""))
-        kept = [f for f in ok if f.annotations_found]
+        kept = [f for f in ok if f.annotations_found and not f.annotations_removed]
         lines = [f"{len(ok)} file{'s' if len(ok) != 1 else ''} de-identified."]
         if kept:
             lines.append(f"\n{len(kept)} file(s) contain EDF+ annotations "
                          f"({sum(f.annotations_found for f in kept)} in total), kept "
                          "unchanged. If they were typed by hand, check them for names "
                          "before sharing.")
+        removed = sum(f.annotations_removed for f in ok)
+        if removed:
+            lines.append(f"\n{removed} EDF+ annotation(s) removed.")
+        warned = [f for f in ok if f.warnings]
+        if warned:
+            lines.append(f"\n{len(warned)} file(s) were de-identified, but:")
+            lines += [f"• {f.source.name}: {w}" for f in warned[:6] for w in f.warnings]
         if bad:
             lines.append(f"\n{len(bad)} file(s) were skipped and left unchanged:")
             lines += [f"• {f.source.name}: {f.error}" for f in bad[:12]]

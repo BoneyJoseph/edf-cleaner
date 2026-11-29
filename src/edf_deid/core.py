@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -357,6 +358,7 @@ class FileResult:
     annotations_found: int = 0
     annotations_removed: int = 0
     error: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -445,16 +447,76 @@ def new_header_block(h: EDFHeader, new_start: datetime, opts: Options) -> bytes:
     block[RECORDING] = build_recording_field(new_start, h.is_edfplus)
     s = new_start
     block[STARTDATE] = f"{s.day:02d}.{s.month:02d}.{s.year % 100:02d}".encode()
-    # new_start keeps the original time of day unless clear_time was chosen
     block[STARTTIME] = f"{s.hour:02d}.{s.minute:02d}.{s.second:02d}".encode()
+    # (only the date really changes: new_start keeps the original time of day
+    # unless the CLI's --clear-time was used; an unreadable time becomes 00.00.00)
     assert len(block) == FIXED_HEADER
     return bytes(block)
 
 
+def _annotation_patches(h: EDFHeader) -> list[tuple[int, bytes]]:
+    """Read-only pass: every (offset, new bytes) needed to remove all annotation
+    text. Raises before anything is written if a record is malformed."""
+    patches = []
+    with open(h.path, "rb") as f:
+        for off, length, first in _annotation_spans(h):
+            f.seek(off)
+            old = f.read(length)
+            new = _scrub_annotation_block(old, keep_timekeeping=first)
+            if new != old:
+                patches.append((off, new))
+    return patches
+
+
+def stamp_file_times(path: Path, when: float | None = None) -> None:
+    """Set modified/accessed (and on Windows, created) time to `when`
+    (default: now), so files show when they were de-identified rather than
+    when they were recorded."""
+    os.utime(path, None if when is None else (when, when))
+    if sys.platform == "win32":
+        _set_windows_creation_time(path, when)
+
+
+def _set_windows_creation_time(path: Path, when: float | None) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.HANDLE]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    pft = ctypes.POINTER(wintypes.FILETIME)
+    k32.SetFileTime.argtypes = [wintypes.HANDLE, pft, pft, pft]
+    k32.SetFileTime.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING = 0x100, 3
+    SHARE_ALL = 0x1 | 0x2 | 0x4
+    h = k32.CreateFileW(str(path), FILE_WRITE_ATTRIBUTES, SHARE_ALL, None,
+                        OPEN_EXISTING, 0, None)
+    if h in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        ft = wintypes.FILETIME()
+        if when is None:
+            k32.GetSystemTimeAsFileTime(ctypes.byref(ft))
+        else:  # Unix seconds -> 100 ns intervals since 1601-01-01
+            v = int((when + 11644473600) * 10_000_000)
+            ft.dwLowDateTime, ft.dwHighDateTime = v & 0xFFFFFFFF, v >> 32
+        if not k32.SetFileTime(h, ctypes.byref(ft), ctypes.byref(ft), ctypes.byref(ft)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        k32.CloseHandle(h)
+
+
 def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
     h, res = item.header, FileResult(item.path)
+    # Everything that can fail on bad input happens before the first write.
     block = new_header_block(h, item.new_start, opts)
     res.annotations_found = count_annotations(h) if h.is_edfplus else 0
+    patches = (_annotation_patches(h)
+               if opts.remove_annotations and h.is_edfplus else [])
 
     dst = output_path_for(item.path, opts)
     work = dst
@@ -465,15 +527,9 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
         with open(work, "r+b") as f:
             f.seek(0)
             f.write(block)
-            if opts.remove_annotations and h.is_edfplus:
-                for off, length, first in _annotation_spans(h):
-                    f.seek(off)
-                    old = f.read(length)
-                    new = _scrub_annotation_block(old, keep_timekeeping=first)
-                    if new != old:
-                        f.seek(off)
-                        f.write(new)
-                res.annotations_removed = res.annotations_found
+            for off, data in patches:
+                f.seek(off)
+                f.write(data)
             f.flush()
             os.fsync(f.fileno())
         if work != dst:
@@ -482,12 +538,18 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
         if work != dst and work.exists():
             work.unlink()
         raise
+    if opts.remove_annotations and h.is_edfplus:
+        res.annotations_removed = res.annotations_found
 
     # read back and confirm the header now says what we intended
     check = read_header(dst)
     if check.raw != block:
         raise EDFFormatError("verification failed: header differs after writing")
     res.output = dst
+    try:
+        stamp_file_times(dst)
+    except OSError as e:
+        res.warnings.append(f"could not reset file dates: {e}")
     return res
 
 

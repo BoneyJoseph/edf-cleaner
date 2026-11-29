@@ -296,3 +296,46 @@ def test_keep_flags_ignored_for_plain_edf(edf_factory, tmp_path):
     p = edf_factory(patient="MRN1 F 04-MAY-1980 Doe_Jane")
     run_batch(tmp_path, Options(subject_id="S1", keep_sex=True, keep_age=True))
     assert field(p, core.PATIENT).rstrip() == "S1"
+
+
+# --- file system dates --------------------------------------------------------
+
+OLD = datetime(2019, 3, 5, 22, 15, 30).timestamp()
+
+
+def _created(p: Path) -> float:
+    st = p.stat()
+    return getattr(st, "st_birthtime", st.st_ctime)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_output_gets_deidentification_time(edf_factory, tmp_path, copy):
+    import sys
+    import time
+    p = edf_factory("rec.edf")
+    core.stamp_file_times(p, OLD)            # pretend it was recorded in 2019
+    assert abs(p.stat().st_mtime - OLD) < 2
+    if sys.platform == "win32":
+        assert abs(_created(p) - OLD) < 2
+    t0 = time.time()
+    res = run_batch(tmp_path, Options(make_copy=copy))
+    out = res.ok[0].output
+    assert not res.ok[0].warnings
+    assert out.stat().st_mtime >= t0 - 2
+    assert out.stat().st_atime >= t0 - 2
+    if sys.platform == "win32":             # creation time only settable on Windows
+        assert _created(out) >= t0 - 2
+    if copy:                                 # the original keeps its own dates
+        assert abs(p.stat().st_mtime - OLD) < 2
+
+
+def test_malformed_annotation_record_writes_nothing(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, annotations=ANNS)
+    h = read_header(p)
+    data = bytearray(p.read_bytes())
+    off = h.header_bytes + 3 * h.record_size + 2 * 2 * 128
+    data[off] = ord("Z")                     # break record 3's timekeeping stamp
+    p.write_bytes(bytes(data))
+    res = run_batch(tmp_path, Options(subject_id="S1", remove_annotations=True))
+    assert res.failed and not res.ok
+    assert p.read_bytes() == bytes(data)
