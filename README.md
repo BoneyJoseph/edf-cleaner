@@ -27,8 +27,8 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
   ⚠ count of files that can't be read (hover or click it for the reasons). The EDF+
   options grey out when the selection has no EDF+ files.
 * The main button, **Clean** (as in BNEL Dicom Cleaner), says exactly what will happen
-  ("Clean 12 files" / "Clean 12 files as copies"). A small spinner and "Cleaning 3 of 12…"
-  show it is working. **Cancel** stops between files, so no file is left half-written.
+  ("Clean 12 files" / "Clean 12 files as copies"). While it runs, the button becomes
+  **Cancel** with a spinner beside it, and the status bar shows "Cleaning 3 of 12…". **Cancel** stops between files, so no file is left half-written.
   **Open folder** opens the folder in Explorer.
 * Look and banner match BNEL Dicom Cleaner: light theme, sage accent, and the
   "Research use only · Not a certified de-identification tool" banner.

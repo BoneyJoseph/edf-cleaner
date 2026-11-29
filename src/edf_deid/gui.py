@@ -230,21 +230,24 @@ class App(ttk.Frame):
             b.grid(row=0, column=i, padx=(0, u(8)))
         self.b_run = ttk.Button(cmd, text="Clean", image=icon("clean", "white"),
                                 compound="left", style="Accent.TButton", command=self._start)
-        self.b_run.grid(row=0, column=4, sticky="e")
+        self.b_run.grid(row=0, column=5, sticky="e")
+        # while running, Clean is replaced by Cancel (same place, same width)
+        # with a spinner just to its left
+        self.spinner = Spinner(cmd, size=u(18))
+        self.b_cancel = ttk.Button(cmd, text="Cancel", image=(t.icon("stop"), "disabled",
+                                   t.icon("stop", "muted")), compound="left",
+                                   command=self._cancel)
+        self._cmd = cmd
 
-        # --- status footer: [spinner] status ........ [Cancel]  credit ---
+        # --- status footer: status ........ credit ---
         foot = ttk.Frame(self)
         foot.grid(row=4, column=0, sticky="ew", pady=(u(10), u(4)))
-        foot.columnconfigure(1, weight=1)
-        self.spinner = Spinner(foot, size=u(16))
+        foot.columnconfigure(0, weight=1)
         # width=1: long status text is clipped instead of widening the window
         self.l_status = ttk.Label(foot, text="Ready", style="Status.TLabel", width=1)
-        self.l_status.grid(row=0, column=1, sticky="ew")
-        self.b_cancel = ttk.Button(foot, text="Cancel", image=(t.icon("stop"), "disabled",
-                                   t.icon("stop", "muted")), compound="left",
-                                   style="Footer.TButton", command=self._cancel)
+        self.l_status.grid(row=0, column=0, sticky="ew")
         ttk.Label(foot, text=CREDIT, style="Credit.TLabel").grid(
-            row=0, column=3, sticky="e", padx=(u(16), 0))
+            row=0, column=1, sticky="e", padx=(u(16), 0))
 
         self._inputs = [self.e_folder, self.k_recursive, self.e_subject, self.date,
                         self.k_copy, self.k_sex, self.k_age, self.k_annot,
@@ -540,15 +543,20 @@ class App(ttk.Frame):
     def _show_activity(self, running: bool, total: int = 0) -> None:
         u = self.theme.u
         if running:
-            self.spinner.grid(row=0, column=0, padx=(0, u(8)))
+            self._cmd.columnconfigure(5, minsize=self.b_run.winfo_width())
+            self.b_run.grid_remove()
+            self.b_cancel.grid(row=0, column=5, sticky="ew")
+            self.spinner.grid(row=0, column=4, padx=(0, u(10)))
             self.spinner.start()
             self.l_status.configure(text=f"Cleaning 0 of {total:,}…")
             self.b_cancel.state(["!disabled"])
-            self.b_cancel.grid(row=0, column=2, padx=(u(8), 0))
+            self.b_cancel.focus_set()
         else:
             self.spinner.stop()
             self.spinner.grid_remove()
             self.b_cancel.grid_remove()
+            self.b_run.grid()
+            self._cmd.columnconfigure(5, minsize=0)
 
     def _poll(self) -> None:
         try:
