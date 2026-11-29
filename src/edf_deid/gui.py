@@ -18,7 +18,7 @@ from .core import (EDF_EXTENSIONS, MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, Batch
                    validate_subject_id)
 from .datepicker import DatePicker
 from .theme import Theme
-from .widgets import ResearchBanner, Tooltip
+from .widgets import ResearchBanner, Spinner, Tooltip
 
 try:  # drag and drop is optional: the app works without it
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -228,26 +228,23 @@ class App(ttk.Frame):
                                  compound="left", command=self._open_folder)
         for i, b in enumerate((self.b_folder, self.b_files, self.b_open)):
             b.grid(row=0, column=i, padx=(0, u(8)))
-        self.b_run = ttk.Button(cmd, text="De-identify", image=icon("clean", "white"),
+        self.b_run = ttk.Button(cmd, text="Clean", image=icon("clean", "white"),
                                 compound="left", style="Accent.TButton", command=self._start)
         self.b_run.grid(row=0, column=4, sticky="e")
 
-        # --- status footer: status · progress · credit ---
+        # --- status footer: [spinner] status ........ [Cancel]  credit ---
         foot = ttk.Frame(self)
         foot.grid(row=4, column=0, sticky="ew", pady=(u(10), u(4)))
-        foot.columnconfigure(0, weight=1)
+        foot.columnconfigure(1, weight=1)
+        self.spinner = Spinner(foot, size=u(16))
         # width=1: long status text is clipped instead of widening the window
         self.l_status = ttk.Label(foot, text="Ready", style="Status.TLabel", width=1)
-        self.l_status.grid(row=0, column=0, sticky="ew")
-        self.progress = ttk.Progressbar(foot, mode="determinate", length=u(170))
-        self.l_pct = ttk.Label(foot, text="", style="Status.TLabel")
+        self.l_status.grid(row=0, column=1, sticky="ew")
         self.b_cancel = ttk.Button(foot, text="Cancel", image=(t.icon("stop"), "disabled",
                                    t.icon("stop", "muted")), compound="left",
                                    style="Footer.TButton", command=self._cancel)
-        # compact status bar (as the Dicom Cleaner does in narrow windows):
-        # credit on its own line, right-aligned
         ttk.Label(foot, text=CREDIT, style="Credit.TLabel").grid(
-            row=1, column=0, columnspan=4, sticky="e", pady=(u(4), 0))
+            row=0, column=3, sticky="e", padx=(u(16), 0))
 
         self._inputs = [self.e_folder, self.k_recursive, self.e_subject, self.date,
                         self.k_copy, self.k_sex, self.k_age, self.k_annot,
@@ -427,12 +424,11 @@ class App(ttk.Frame):
         if busy:
             self.b_run.state(["disabled"])
         elif n:
-            self.b_run.configure(text=(f"Create {_plural(n, 'copy', 'copies')}"
-                                       if self.v_copy.get()
-                                       else f"De-identify {_plural(n, 'file')}"))
+            self.b_run.configure(text=f"Clean {_plural(n, 'file')}"
+                                 + (" as copies" if self.v_copy.get() else ""))
             self.b_run.state(["!disabled"])
         else:
-            self.b_run.configure(text="De-identify")
+            self.b_run.configure(text="Clean")
             self.b_run.state(["disabled"])
 
     def _output_dir(self) -> Path | None:
@@ -539,18 +535,19 @@ class App(ttk.Frame):
     def _cancel(self) -> None:
         self.stop_event.set()
         self.b_cancel.state(["disabled"])
-        self.l_status.configure(text="Stopping after the current file…")
+        self.l_status.configure(text="Stopping…")
 
     def _show_activity(self, running: bool, total: int = 0) -> None:
         u = self.theme.u
         if running:
-            self.progress.configure(maximum=max(total, 1), value=0)
-            self.progress.grid(row=0, column=1, padx=(u(12), u(8)))
-            self.l_pct.grid(row=0, column=2)
-            self.l_pct.configure(text=f"0 / {total:,} · 0%")
+            self.spinner.grid(row=0, column=0, padx=(0, u(8)))
+            self.spinner.start()
+            self.l_status.configure(text=f"Cleaning 0 of {total:,}…")
             self.b_cancel.state(["!disabled"])
-            self.b_cancel.grid(row=0, column=3, padx=(u(8), 0))
+            self.b_cancel.grid(row=0, column=2, padx=(u(8), 0))
         else:
+            self.spinner.stop()
+            self.spinner.grid_remove()
             self.b_cancel.grid_remove()
 
     def _poll(self) -> None:
@@ -563,11 +560,9 @@ class App(ttk.Frame):
                     if token == self.scan_token:
                         self._scan_done(summary, error)
                 elif kind == "progress":
-                    _, i, n, name = msg
-                    self.progress.configure(value=i, maximum=max(n, 1))
-                    self.l_pct.configure(text=f"{i:,} / {n:,} · {round(100 * i / max(n, 1))}%")
-                    if not self.stop_event.is_set() and name:
-                        self.l_status.configure(text=f"De-identifying {name}")
+                    _, i, n, _name = msg
+                    if not self.stop_event.is_set() and i < n:
+                        self.l_status.configure(text=f"Cleaning {i + 1:,} of {n:,}…")
                 elif kind == "done":
                     self._finish(msg[1])
                 elif kind == "error":
@@ -595,16 +590,13 @@ class App(ttk.Frame):
             return
         ok, bad = res.ok, res.failed
         not_done = res.total - len(res.files)
-        verb = "copied and de-identified" if self.v_copy.get() else "de-identified"
-        parts = [f"{len(ok):,} {verb}"]
+        verb = "cleaned (as copies)" if self.v_copy.get() else "cleaned"
+        parts = ["Stopped" if res.cancelled else "Done", f"{len(ok):,} cleaned"]
         if bad:
             parts.append(f"{len(bad):,} skipped")
         if res.cancelled:
-            parts.append(f"stopped, {not_done:,} not started")
+            parts.append(f"{not_done:,} unchanged")
         self.l_status.configure(text=" · ".join(parts))
-        self.progress.configure(value=len(res.files), maximum=max(res.total, 1))
-        self.l_pct.configure(text=f"{len(res.files):,} / {res.total:,} · "
-                                  f"{round(100 * len(res.files) / max(res.total, 1))}%")
 
         lines = [f"{_plural(len(ok), 'file')} {verb}."]
         if res.cancelled:
@@ -620,7 +612,7 @@ class App(ttk.Frame):
             lines.append(f"\n{_plural(removed, 'EDF+ annotation')} removed.")
         warned = [f for f in ok if f.warnings]
         if warned:
-            lines.append(f"\n{_plural(len(warned), 'file')} de-identified, but:")
+            lines.append(f"\n{_plural(len(warned), 'file')} cleaned, but:")
             lines += [f"• {f.source.name}: {w}" for f in warned[:6] for w in f.warnings]
         if bad:
             lines.append(f"\n{_plural(len(bad), 'file')} skipped and left unchanged:")

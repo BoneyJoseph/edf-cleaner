@@ -135,3 +135,33 @@ class ResearchBanner(tk.Canvas):
         if self.mode != "icon":
             self.create_text(x, cy, text=self.WARNING, anchor="w", font=self.warn_font,
                              fill=self.WARNING_TEXT)
+
+
+class Spinner(tk.Canvas):
+    """Small rotating ring (Windows-style busy indicator) in the accent colour."""
+
+    def __init__(self, master, size: int = 14, color: str = "#5C7564",
+                 track: str = "#DDE0DC", background: str = "#F4F4F3"):
+        super().__init__(master, width=size, height=size, highlightthickness=0, bd=0,
+                         background=background)
+        w = max(2, round(size / 6))
+        pad = w / 2 + 1
+        box = (pad, pad, size - pad, size - pad)
+        self.create_oval(*box, outline=track, width=w)
+        self.arc = self.create_arc(*box, start=90, extent=120, style="arc",
+                                   outline=color, width=w)
+        self._angle, self._job = 90, None
+
+    def start(self) -> None:
+        if self._job is None:
+            self._tick()
+
+    def stop(self) -> None:
+        if self._job is not None:
+            self.after_cancel(self._job)
+            self._job = None
+
+    def _tick(self) -> None:
+        self._angle = (self._angle - 24) % 360
+        self.itemconfigure(self.arc, start=self._angle)
+        self._job = self.after(45, self._tick)
