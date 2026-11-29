@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, CREDIT, SUBTITLE, __version__
+from . import APP_NAME, CREDIT, SUBTITLE
 from .core import (MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult, Options,
                    find_edf_files, run_batch, validate_subject_id)
 from .datepicker import DatePicker
@@ -30,6 +30,23 @@ def _enable_hidpi() -> None:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+
+
+def _set_icon(root: tk.Tk) -> None:
+    """Window + taskbar icon (the exe itself gets the .ico from PyInstaller)."""
+    assets = Path(__file__).resolve().parent / "assets"
+    try:
+        if sys.platform == "win32":
+            import ctypes   # own taskbar group/icon instead of python.exe's
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BNEL.EDFCleaner")
+            root.iconbitmap(default=str(assets / "app-icon.ico"))
+        else:
+            imgs = [tk.PhotoImage(file=str(assets / f"app-icon-{n}.png")) for n in (16, 32, 64)]
+            imgs.append(tk.PhotoImage(file=str(assets / "app-icon.png")))
+            root.iconphoto(True, *imgs)
+            root._icon_refs = imgs          # keep references alive
+    except Exception:
+        pass   # an icon problem must never stop the app
 
 
 def _apply_theme(root: tk.Tk) -> str:
@@ -181,8 +198,8 @@ class App(ttk.Frame):
         self.b_run.grid(row=0, column=2, sticky="e")
 
         ttk.Separator(self).grid(row=9, column=0, sticky="ew", pady=(14, 6))
-        ttk.Label(self, text=f"{CREDIT}  ·  v{__version__}",
-                  style="Muted.TLabel").grid(row=10, column=0)
+        ttk.Label(self, text=CREDIT, style="Muted.TLabel").grid(
+            row=10, column=0, sticky="w")
 
         self._inputs = [self.e_folder, self.b_browse, self.s_recursive, self.e_subject,
                         self.date,
@@ -366,6 +383,7 @@ def main() -> None:
     _enable_hidpi()
     root = tk.Tk()
     root.title(APP_NAME)
+    _set_icon(root)
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
     root.update_idletasks()

@@ -26,3 +26,14 @@ def test_cli_run(tmp_path):
     p = make_edf(tmp_path / "a.edf")
     assert main([str(tmp_path), "-s", "S1", "-y"]) == 0
     assert p.read_bytes()[8:88].rstrip() == b"S1"
+
+
+def test_icon_assets_present():
+    from pathlib import Path
+    from PIL import Image
+    import edf_deid
+    assets = Path(edf_deid.__file__).parent / "assets"
+    with Image.open(assets / "app-icon.ico") as ico:
+        assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= ico.ico.sizes()
+    for n in (16, 24, 32, 48, 64, 128):
+        assert Image.open(assets / f"app-icon-{n}.png").size == (n, n)

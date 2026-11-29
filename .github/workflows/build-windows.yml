@@ -34,7 +34,9 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --windowed --onedir
           --name "BNEL EDF Cleaner"
+          --icon src/edf_deid/assets/app-icon.ico
           --collect-data sv_ttk
+          --collect-data edf_deid
           --hidden-import darkdetect
           packaging/launch.py
 

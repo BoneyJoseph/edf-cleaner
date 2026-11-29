@@ -82,6 +82,22 @@ Releases: bump `version` in `pyproject.toml` and `src/edf_deid/__init__.py`, the
 `git tag v2.x.y && git push --tags`. GitHub Actions builds the Windows zip and attaches
 it to the release.
 
+## Icon
+
+Same family as BNEL Dicom Cleaner: black tile, white low-poly wireframe head
+(the same head shape), heavy white lettering, rounded Windows 11 tile with a grey
+rim. EEG traces replace the MRI brain. 128–256 px show the full artwork with
+lettering; 16–64 px use a simplified head-only version that stays readable.
+
+Regenerate (needs Pillow, numpy, scipy and the Montserrat ExtraBold font):
+
+```bash
+pip install ".[icon]"
+python packaging/icon/make_icon.py
+```
+
+This writes `packaging/icon/icon-art.png` and `src/edf_deid/assets/app-icon.ico` + PNGs.
+
 ## What was wrong with v1
 
 `legacy/edf_deidentifier_v1.py` is kept for reference. Its problems:
