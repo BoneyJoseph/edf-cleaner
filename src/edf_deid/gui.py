@@ -11,11 +11,14 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import APP_NAME, CREDIT
-from .core import (MAX_YEAR, MIN_YEAR, BatchResult, Options,
+from .core import (MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult, Options,
                    find_edf_files, run_batch, validate_subject_id)
 from .datepicker import DatePicker
 
 DEFAULT_DATE = date(2000, 1, 1)
+SUBJECT_HINT = (f"Optional. Plain letters, digits and symbols, up to "
+                f"{MAX_SUBJECT_ID_LEN} characters.")
+DATE_HINT = "Default 2000-01-01. Every file gets this date; the start time is kept."
 PAD = 16
 
 
@@ -89,6 +92,9 @@ class App(ttk.Frame):
         self.v_age = tk.BooleanVar(value=False)
 
         self._build()
+        for label, text in ((self.l_count, "No folder selected"),
+                            (self.l_subject, SUBJECT_HINT), (self.l_date, DATE_HINT)):
+            self._note(label, text)          # grey from the start
         self.grid(sticky="nsew")
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
@@ -102,8 +108,6 @@ class App(ttk.Frame):
 
     def _note(self, label: ttk.Label, text: str, error: bool = False) -> None:
         label.configure(text=text, foreground=self.err if error else self.muted)
-        if label in (self.l_subject, self.l_date):   # error-only labels take no space
-            label.grid() if text else label.grid_remove()
 
     def _card(self, row: int, title: str) -> ttk.Frame:
         ttk.Label(self, text=title, style="Section.TLabel").grid(
@@ -140,19 +144,17 @@ class App(ttk.Frame):
         c = self._card(4, "Replace with")
         ttk.Label(c, text="Subject ID").grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.e_subject = ttk.Entry(c, textvariable=self.v_subject)
-        self.e_subject.grid(row=0, column=1, columnspan=2, sticky="ew", pady=(0, 8))
-        # empty unless there is a problem to show
-        self.l_subject = ttk.Label(c, style="Muted.TLabel", text="")
-        self.l_subject.grid(row=1, column=1, columnspan=2, sticky="w", pady=(2, 6))
+        self.e_subject.grid(row=0, column=1, columnspan=2, sticky="ew")
+        # hint line; shows the error in red when the entry is invalid
+        self.l_subject = ttk.Label(c, style="Muted.TLabel", text=SUBJECT_HINT)
+        self.l_subject.grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 8))
 
         ttk.Label(c, text="Recording date").grid(row=2, column=0, sticky="w", padx=(0, 12))
         self.date = DatePicker(c, DEFAULT_DATE, MIN_YEAR, MAX_YEAR,
                                on_change=self._check_date)
         self.date.grid(row=2, column=1, columnspan=2, sticky="w")
-        self.l_date = ttk.Label(c, style="Muted.TLabel", text="")
-        self.l_date.grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 0))
-        self.l_subject.grid_remove()
-        self.l_date.grid_remove()
+        self.l_date = ttk.Label(c, style="Muted.TLabel", text=DATE_HINT)
+        self.l_date.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 0))
 
         # Options
         c = self._card(6, "Options")
@@ -208,7 +210,7 @@ class App(ttk.Frame):
         except ValueError as e:
             self._note(self.l_date, str(e), error=True)
             return False
-        self._note(self.l_date, "")
+        self._note(self.l_date, DATE_HINT)
         return True
 
     def _browse(self) -> None:
@@ -248,7 +250,7 @@ class App(ttk.Frame):
         except ValueError as e:
             self._note(self.l_subject, str(e), error=True)
             return False
-        self._note(self.l_subject, "")
+        self._note(self.l_subject, SUBJECT_HINT)
         return True
 
     def _set_busy(self, busy: bool) -> None:
