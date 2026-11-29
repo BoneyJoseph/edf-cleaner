@@ -10,14 +10,12 @@ from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, CREDIT, SUBTITLE
-from .core import (MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult, Options,
+from . import APP_NAME, CREDIT
+from .core import (MAX_YEAR, MIN_YEAR, BatchResult, Options,
                    find_edf_files, run_batch, validate_subject_id)
 from .datepicker import DatePicker
 
 DEFAULT_DATE = date(2000, 1, 1)
-DATE_HINT = ("Default 2000-01-01. Every file gets this date; "
-             "the start time is kept.")
 PAD = 16
 
 
@@ -104,6 +102,8 @@ class App(ttk.Frame):
 
     def _note(self, label: ttk.Label, text: str, error: bool = False) -> None:
         label.configure(text=text, foreground=self.err if error else self.muted)
+        if label in (self.l_subject, self.l_date):   # error-only labels take no space
+            label.grid() if text else label.grid_remove()
 
     def _card(self, row: int, title: str) -> ttk.Frame:
         ttk.Label(self, text=title, style="Section.TLabel").grid(
@@ -118,9 +118,6 @@ class App(ttk.Frame):
         self.columnconfigure(0, weight=1)
         ttk.Label(self, text=APP_NAME, style="Title.TLabel").grid(
             row=0, column=0, sticky="w")
-        ttk.Label(self, style="Muted.TLabel",
-                  text=f"{SUBTITLE}: removes patient and recording details from "
-                       "EDF and EDF+ files.").grid(row=1, column=0, sticky="w")
 
         # Files
         c = self._card(2, "Files")
@@ -143,19 +140,19 @@ class App(ttk.Frame):
         c = self._card(4, "Replace with")
         ttk.Label(c, text="Subject ID").grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.e_subject = ttk.Entry(c, textvariable=self.v_subject)
-        self.e_subject.grid(row=0, column=1, columnspan=2, sticky="ew")
-        self.l_subject = ttk.Label(
-            c, style="Muted.TLabel",
-            text=f"Optional. Plain letters, digits and symbols, up to "
-                 f"{MAX_SUBJECT_ID_LEN} characters.")
-        self.l_subject.grid(row=1, column=1, columnspan=2, sticky="w", pady=(4, 8))
+        self.e_subject.grid(row=0, column=1, columnspan=2, sticky="ew", pady=(0, 8))
+        # empty unless there is a problem to show
+        self.l_subject = ttk.Label(c, style="Muted.TLabel", text="")
+        self.l_subject.grid(row=1, column=1, columnspan=2, sticky="w", pady=(2, 6))
 
         ttk.Label(c, text="Recording date").grid(row=2, column=0, sticky="w", padx=(0, 12))
         self.date = DatePicker(c, DEFAULT_DATE, MIN_YEAR, MAX_YEAR,
                                on_change=self._check_date)
         self.date.grid(row=2, column=1, columnspan=2, sticky="w")
-        self.l_date = ttk.Label(c, style="Muted.TLabel", text=DATE_HINT)
-        self.l_date.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        self.l_date = ttk.Label(c, style="Muted.TLabel", text="")
+        self.l_date.grid(row=3, column=1, columnspan=2, sticky="w", pady=(2, 0))
+        self.l_subject.grid_remove()
+        self.l_date.grid_remove()
 
         # Options
         c = self._card(6, "Options")
@@ -168,23 +165,8 @@ class App(ttk.Frame):
                                      text="Keep age at recording (EDF+ files)")
         self.k_annot = ttk.Checkbutton(c, variable=self.v_annot,
                                        text="Remove all EDF+ annotations")
-        rows = [(self.k_copy, None),
-                (self.k_sex, None),
-                (self.k_age, "The birthdate moves with the recording date, so the "
-                             "age stays exact; ages of 90 and over are removed."),
-                (self.k_annot, "Off: annotations are kept exactly as they are.")]
-        r = 0
-        for w, hint in rows:
+        for r, w in enumerate((self.k_copy, self.k_sex, self.k_age, self.k_annot)):
             w.grid(row=r, column=0, columnspan=3, sticky="w", pady=(0 if r == 0 else 4, 0))
-            r += 1
-            if hint:
-                ttk.Label(c, style="Muted.TLabel", text=hint).grid(
-                    row=r, column=0, columnspan=3, sticky="w", padx=(28, 0))
-                r += 1
-        ttk.Label(c, style="Muted.TLabel",
-                  text="Signal data is never changed. Output files are dated with the "
-                       "time they were de-identified.").grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         # Action row
         act = ttk.Frame(self)
@@ -199,7 +181,7 @@ class App(ttk.Frame):
 
         ttk.Separator(self).grid(row=9, column=0, sticky="ew", pady=(14, 6))
         ttk.Label(self, text=CREDIT, style="Muted.TLabel").grid(
-            row=10, column=0, sticky="w")
+            row=10, column=0, sticky="e")
 
         self._inputs = [self.e_folder, self.b_browse, self.s_recursive, self.e_subject,
                         self.date,
@@ -226,7 +208,7 @@ class App(ttk.Frame):
         except ValueError as e:
             self._note(self.l_date, str(e), error=True)
             return False
-        self._note(self.l_date, DATE_HINT)
+        self._note(self.l_date, "")
         return True
 
     def _browse(self) -> None:
@@ -266,8 +248,7 @@ class App(ttk.Frame):
         except ValueError as e:
             self._note(self.l_subject, str(e), error=True)
             return False
-        self._note(self.l_subject, f"Optional. Plain letters, digits and symbols, "
-                                   f"up to {MAX_SUBJECT_ID_LEN} characters.")
+        self._note(self.l_subject, "")
         return True
 
     def _set_busy(self, busy: bool) -> None:
