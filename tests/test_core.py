@@ -1,0 +1,298 @@
+from datetime import date, datetime
+from pathlib import Path
+
+import pytest
+
+from edf_deid import core
+from edf_deid.core import (EDFFormatError, Options, count_annotations,
+                           find_edf_files, read_header, run_batch,
+                           validate_subject_id)
+
+
+def hdr(path: Path) -> bytes:
+    return path.read_bytes()[:256]
+
+
+def field(path: Path, s: slice) -> str:
+    return hdr(path)[s].decode("ascii")
+
+
+def body(path: Path) -> bytes:
+    h = read_header(path)
+    return path.read_bytes()[h.header_bytes:]
+
+
+# --- basic header rewrite -------------------------------------------------
+
+def test_plain_edf_fixed_date(edf_factory, tmp_path):
+    p = edf_factory()
+    before_body = body(p)
+    res = run_batch(tmp_path, Options(subject_id="SUBJ01"))
+    assert len(res.ok) == 1 and not res.failed
+    assert field(p, core.PATIENT) == "SUBJ01".ljust(80)
+    assert field(p, core.RECORDING) == " " * 80
+    assert field(p, core.STARTDATE) == "01.01.00"
+    assert field(p, core.STARTTIME) == "22.15.30"   # time kept by default
+    assert body(p) == before_body                   # signal data untouched
+    assert len(p.read_bytes()) == 256 * 3 + 6 * 2 * 128 * 2
+
+
+def test_edfplus_fields_stay_spec_compliant(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True)
+    run_batch(tmp_path, Options(subject_id="Pt 07", target_date=date(2010, 6, 15)))
+    assert field(p, core.PATIENT).rstrip() == "Pt_07 X X X"
+    assert field(p, core.RECORDING).rstrip() == "Startdate 15-JUN-2010 X X X"
+    assert field(p, core.STARTDATE) == "15.06.10"
+    assert field(p, core.RESERVED).startswith("EDF+C")
+
+
+def test_blank_subject_id_edfplus_uses_X(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True)
+    run_batch(tmp_path, Options(subject_id=""))
+    assert field(p, core.PATIENT).rstrip() == "X X X X"
+
+
+def test_other_header_fields_unchanged(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True)
+    before = p.read_bytes()
+    run_batch(tmp_path, Options(subject_id="S1"))
+    after = p.read_bytes()
+    assert before[0:8] == after[0:8]
+    assert before[184:] == after[184:]   # everything after start time
+
+
+def test_clear_time(edf_factory, tmp_path):
+    p = edf_factory()
+    run_batch(tmp_path, Options(clear_time=True))
+    assert field(p, core.STARTTIME) == "00.00.00"
+
+
+# --- subject ID validation (v1 corrupted files here) ------------------------
+
+@pytest.mark.parametrize("bad", ["Müller", "pté", "x" * 75, "tab\there"])
+def test_bad_subject_ids_rejected(bad):
+    with pytest.raises(ValueError):
+        validate_subject_id(bad)
+
+
+def test_bad_subject_id_writes_nothing(edf_factory, tmp_path):
+    p = edf_factory()
+    before = p.read_bytes()
+    with pytest.raises(ValueError):
+        run_batch(tmp_path, Options(subject_id="Müller"))
+    assert p.read_bytes() == before
+
+
+def test_max_length_subject_id_fits(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True)
+    sid = "A" * core.MAX_SUBJECT_ID_LEN
+    run_batch(tmp_path, Options(subject_id=sid))
+    assert field(p, core.PATIENT) == f"{sid} X X X"
+    assert field(p, core.RECORDING).startswith("Startdate")
+
+
+# --- files that are not EDF are never touched ------------------------------
+
+def test_non_edf_file_untouched(tmp_path, edf_factory):
+    good = edf_factory("good.edf")
+    fake = tmp_path / "fake.edf"
+    fake.write_bytes(b"PK\x03\x04 this is a zip" + bytes(300))
+    before = fake.read_bytes()
+    res = run_batch(tmp_path, Options(subject_id="S"))
+    assert fake.read_bytes() == before
+    assert [f.source.name for f in res.failed] == ["fake.edf"]
+    assert [f.source.name for f in res.ok] == [good.name]
+
+
+def test_bdf_rejected(tmp_path):
+    p = tmp_path / "x.edf"
+    p.write_bytes(b"\xffBIOSEMI" + bytes(400))
+    with pytest.raises(EDFFormatError, match="BDF"):
+        read_header(p)
+
+
+def test_inconsistent_header_size_rejected(tmp_path, edf_factory):
+    p = edf_factory()
+    data = bytearray(p.read_bytes())
+    data[184:192] = b"999     "
+    p.write_bytes(bytes(data))
+    with pytest.raises(EDFFormatError):
+        read_header(p)
+
+
+def test_truncated_and_unknown_record_count(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, n_records_field=-1,
+                    annotations=[(2, "Spike")])
+    data = p.read_bytes()
+    p.write_bytes(data[:-100])          # chop off part of the last record
+    h = read_header(p)
+    assert h.complete_records == 5
+    res = run_batch(tmp_path, Options(remove_annotations=True))
+    assert len(res.ok) == 1
+
+
+# --- dates --------------------------------------------------------------
+
+def test_two_digit_year_window():
+    assert core.two_digit_year(85) == 1985
+    assert core.two_digit_year(99) == 1999
+    assert core.two_digit_year(0) == 2000
+    assert core.two_digit_year(84) == 2084
+
+
+def test_edfplus_four_digit_year_wins(edf_factory):
+    p = edf_factory(edfplus=True, startdate="05.03.19",
+                    recording="Startdate 05-MAR-2019 X X X")
+    assert read_header(p).start == datetime(2019, 3, 5, 22, 15, 30)
+
+
+def test_target_year_out_of_range(edf_factory, tmp_path):
+    edf_factory()
+    with pytest.raises(ValueError):
+        run_batch(tmp_path, Options(target_date=date(2100, 1, 1)))
+
+
+def test_shift_keeps_intervals(edf_factory, tmp_path):
+    a = edf_factory("night1.edf", startdate="05.03.19", starttime="22.15.30")
+    b = edf_factory("night3.edf", startdate="07.03.19", starttime="08.00.00")
+    res = run_batch(tmp_path, Options(date_mode="shift",
+                                      target_date=date(2001, 1, 1)))
+    assert len(res.ok) == 2
+    assert (field(a, core.STARTDATE), field(a, core.STARTTIME)) == ("01.01.01", "22.15.30")
+    assert (field(b, core.STARTDATE), field(b, core.STARTTIME)) == ("03.01.01", "08.00.00")
+
+
+def test_shift_crosses_month_and_leap_day(edf_factory, tmp_path):
+    a = edf_factory("a.edf", startdate="27.02.19")
+    b = edf_factory("b.edf", startdate="02.03.19")   # 3 days later
+    run_batch(tmp_path, Options(date_mode="shift", target_date=date(2004, 2, 27)))
+    assert field(a, core.STARTDATE) == "27.02.04"
+    assert field(b, core.STARTDATE) == "01.03.04"    # 2004 has 29 Feb
+
+
+def test_shift_aborts_on_unreadable_date(edf_factory, tmp_path):
+    a = edf_factory("a.edf")
+    b = edf_factory("b.edf", startdate="xx.yy.zz")
+    before = (a.read_bytes(), b.read_bytes())
+    res = run_batch(tmp_path, Options(date_mode="shift"))
+    assert res.aborted and "b.edf" in res.aborted
+    assert (a.read_bytes(), b.read_bytes()) == before
+
+
+def test_fixed_mode_repairs_unreadable_date(edf_factory, tmp_path):
+    p = edf_factory(startdate="xx.yy.zz", starttime="??")
+    res = run_batch(tmp_path, Options())
+    assert len(res.ok) == 1
+    assert field(p, core.STARTDATE) == "01.01.00"
+    assert field(p, core.STARTTIME) == "00.00.00"
+
+
+# --- annotations -----------------------------------------------------------
+
+ANNS = [(1, "Pt John Doe awake"), (3.5, "Seizure"), (4, "Called Dr Smith")]
+
+
+def test_annotations_counted_but_kept_by_default(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, annotations=ANNS)
+    res = run_batch(tmp_path, Options())
+    assert res.ok[0].annotations_found == 3
+    assert res.ok[0].annotations_removed == 0
+    assert b"John Doe" in p.read_bytes()
+
+
+def test_annotations_removed_timekeeping_kept(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, annotations=ANNS)
+    h0 = read_header(p)
+    res = run_batch(tmp_path, Options(remove_annotations=True))
+    assert res.ok[0].annotations_removed == 3
+    data = p.read_bytes()
+    assert b"John" not in data and b"Smith" not in data and b"Seizure" not in data
+    assert count_annotations(read_header(p)) == 0
+    # every record still starts with its timekeeping stamp
+    for r in range(6):
+        off = h0.header_bytes + r * h0.record_size + 2 * 2 * 128
+        assert data[off:off + 6].startswith(f"+{r}\x14\x14\x00".encode())
+
+
+def test_remove_annotations_leaves_eeg_samples(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, annotations=ANNS)
+    h = read_header(p)
+    eeg = lambda d: b"".join(
+        d[h.header_bytes + r * h.record_size: h.header_bytes + r * h.record_size + 512]
+        for r in range(6))
+    before = eeg(p.read_bytes())
+    run_batch(tmp_path, Options(remove_annotations=True))
+    assert eeg(p.read_bytes()) == before
+
+
+# --- copy mode / discovery --------------------------------------------------
+
+def test_copy_mode_keeps_original(edf_factory, tmp_path):
+    p = edf_factory("rec.edf")
+    before = p.read_bytes()
+    res = run_batch(tmp_path, Options(subject_id="S", make_copy=True))
+    out = tmp_path / "rec_deid.edf"
+    assert p.read_bytes() == before
+    assert res.ok[0].output == out
+    assert field(out, core.PATIENT).rstrip() == "S"
+    assert not list(tmp_path.glob("*.part"))
+    # second run must not create rec_deid_deid.edf
+    run_batch(tmp_path, Options(subject_id="S", make_copy=True))
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["rec.edf", "rec_deid.edf"]
+
+
+def test_recursive_and_extension_case(tmp_path):
+    from conftest import make_edf
+    (tmp_path / "sub").mkdir()
+    make_edf(tmp_path / "A.EDF")
+    make_edf(tmp_path / "sub" / "b.edf")
+    (tmp_path / "notes.txt").write_text("x")
+    assert [p.name for p in find_edf_files(tmp_path, Options())] == ["A.EDF"]
+    assert len(find_edf_files(tmp_path, Options(recursive=True))) == 2
+
+
+def test_idempotent(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, annotations=ANNS)
+    opts = Options(subject_id="S1", remove_annotations=True)
+    run_batch(tmp_path, opts)
+    once = p.read_bytes()
+    run_batch(tmp_path, opts)
+    assert p.read_bytes() == once
+
+
+# --- keep sex / age (EDF+) ---------------------------------------------------
+
+def test_keep_sex_and_age(edf_factory, tmp_path):
+    # born 04 May 1980, recorded 05 Mar 2019 -> age 38
+    p = edf_factory(edfplus=True, patient="MRN1 F 04-MAY-1980 Doe_Jane")
+    run_batch(tmp_path, Options(subject_id="S1", keep_sex=True, keep_age=True,
+                                target_date=date(2000, 1, 1)))
+    code, sex, birth, name = field(p, core.PATIENT).split()
+    assert (code, sex, name) == ("S1", "F", "X")
+    bd = core._parse_edfplus_date(birth)
+    assert bd != date(1980, 5, 4)
+    assert core.age_on(bd, date(2000, 1, 1)) == 38
+
+
+def test_keep_age_hides_90_plus(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, patient="MRN1 M 01-JAN-1925 Old_Man")
+    run_batch(tmp_path, Options(keep_sex=True, keep_age=True))
+    assert field(p, core.PATIENT).split() == ["X", "M", "X", "X"]
+
+
+def test_keep_flags_off_by_default(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, patient="MRN1 F 04-MAY-1980 Doe_Jane")
+    run_batch(tmp_path, Options(subject_id="S1"))
+    assert field(p, core.PATIENT).split() == ["S1", "X", "X", "X"]
+
+
+def test_keep_flags_ignore_garbage(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, patient="MRN1 female 1980/05/04 Doe")
+    run_batch(tmp_path, Options(keep_sex=True, keep_age=True))
+    assert field(p, core.PATIENT).split() == ["X", "X", "X", "X"]
+
+
+def test_keep_flags_ignored_for_plain_edf(edf_factory, tmp_path):
+    p = edf_factory(patient="MRN1 F 04-MAY-1980 Doe_Jane")
+    run_batch(tmp_path, Options(subject_id="S1", keep_sex=True, keep_age=True))
+    assert field(p, core.PATIENT).rstrip() == "S1"

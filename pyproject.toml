@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edf-cleaner"
+version = "2.0.0"
+description = "De-identify EDF/EDF+ files: patient, recording, date/time and annotations"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Boney Joseph, M.B.B.S." }]
+dependencies = ["sv-ttk>=2.6", "darkdetect>=0.8"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "numpy", "pyedflib", "mne"]
+
+[project.scripts]
+edf-deid = "edf_deid.cli:main"
+
+[project.gui-scripts]
+edf-cleaner = "edf_deid.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

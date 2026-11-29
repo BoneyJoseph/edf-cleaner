@@ -1,0 +1,22 @@
+# Never commit recordings - this repo is public at times.
+*.edf
+*.EDF
+*.bdf
+*.BDF
+*.rec
+*.part
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Build output
+build/
+dist/
+*.spec
+*.zip
+*.exe

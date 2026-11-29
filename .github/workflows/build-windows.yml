@@ -1,0 +1,56 @@
+name: Build Windows app
+
+# Every push to main builds a downloadable zip (Actions -> run -> Artifacts).
+# Pushing a tag like v2.0.0 also attaches the zip to a GitHub Release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install . pyinstaller
+
+      # --onedir (not --onefile): a one-file exe unpacks itself into
+      # %TEMP%\_MEIxxxxxx on every launch and must delete it on exit. On managed
+      # Windows PCs antivirus often still holds those DLLs, which causes the
+      # "Failed to remove temporary directory" warning. A folder build never
+      # unpacks anything, so the warning cannot happen (and it starts faster).
+      - name: Build
+        run: >
+          pyinstaller --noconfirm --clean --windowed --onedir
+          --name "BNEL EDF Cleaner"
+          --collect-data sv_ttk
+          --hidden-import darkdetect
+          packaging/launch.py
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          $v = (python -c "import edf_deid; print(edf_deid.__version__)")
+          Compress-Archive -Path "dist/BNEL EDF Cleaner" -DestinationPath "BNEL-EDF-Cleaner-$v-windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BNEL-EDF-Cleaner-windows
+          path: BNEL-EDF-Cleaner-*-windows.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: BNEL-EDF-Cleaner-*-windows.zip

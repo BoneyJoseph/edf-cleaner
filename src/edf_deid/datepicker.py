@@ -1,0 +1,160 @@
+"""Compact date field with a calendar popup (pure ttk, matches the theme)."""
+
+from __future__ import annotations
+
+import calendar
+import tkinter as tk
+from datetime import date
+from tkinter import ttk
+from typing import Callable
+
+WEEKDAYS = ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
+
+
+class DatePicker(ttk.Frame):
+    """Entry showing YYYY-MM-DD plus a button that opens a month calendar.
+
+    The entry can also be typed into. `get()` returns a date or raises
+    ValueError; `on_change` is called whenever the value changes."""
+
+    def __init__(self, master, value: date, min_year: int, max_year: int,
+                 on_change: Callable[[], None] | None = None):
+        super().__init__(master)
+        self.min_year, self.max_year = min_year, max_year
+        self.on_change = on_change
+        self.var = tk.StringVar(value=value.isoformat())
+        self.entry = ttk.Entry(self, textvariable=self.var, width=12)
+        self.entry.grid(row=0, column=0)
+        self.button = ttk.Button(self, text="Calendar ▾", command=self.open)
+        self.button.grid(row=0, column=1, padx=(6, 0))
+        self.var.trace_add("write", lambda *_: self.on_change and self.on_change())
+        self.entry.bind("<Alt-Down>", lambda e: self.open())
+        self.popup: tk.Toplevel | None = None
+
+    # --- value -------------------------------------------------------------
+
+    def get(self) -> date:
+        text = self.var.get().strip()
+        try:
+            d = date.fromisoformat(text)
+        except ValueError:
+            raise ValueError("Enter the date as YYYY-MM-DD, e.g. 2000-01-01") from None
+        if not self.min_year <= d.year <= self.max_year:
+            raise ValueError(f"EDF dates must be between {self.min_year} and "
+                             f"{self.max_year}")
+        return d
+
+    def set(self, d: date) -> None:
+        self.var.set(d.isoformat())
+
+    def state(self, spec=None):
+        if spec is not None:
+            self.entry.state(spec)
+            self.button.state(spec)
+        return self.entry.state()
+
+    # --- popup ---------------------------------------------------------------
+
+    def open(self) -> None:
+        if self.popup is not None:
+            self.close()
+            return
+        try:
+            self.selected = self.get()
+        except ValueError:
+            self.selected = date(2000, 1, 1)
+        self.shown = (self.selected.year, self.selected.month)
+
+        top = self.popup = tk.Toplevel(self)
+        top.withdraw()
+        top.overrideredirect(True)
+        top.transient(self.winfo_toplevel())
+        outer = ttk.Frame(top, style="Card.TFrame", padding=8)
+        outer.pack(fill="both", expand=True)
+
+        head = ttk.Frame(outer)
+        head.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        head.columnconfigure(2, weight=1)
+        for i, (txt, step) in enumerate((("«", -12), ("‹", -1))):
+            ttk.Button(head, text=txt, width=2, style="Toolbutton",
+                       command=lambda s=step: self._move(s)).grid(row=0, column=i)
+        self.title = ttk.Label(head, anchor="center", font="SunValleyBodyStrongFont")
+        self.title.grid(row=0, column=2, sticky="ew", padx=6)
+        for i, (txt, step) in enumerate((("›", 1), ("»", 12))):
+            ttk.Button(head, text=txt, width=2, style="Toolbutton",
+                       command=lambda s=step: self._move(s)).grid(row=0, column=3 + i)
+
+        self.grid_frame = ttk.Frame(outer)
+        self.grid_frame.grid(row=1, column=0)
+        for c, wd in enumerate(WEEKDAYS):
+            ttk.Label(self.grid_frame, text=wd, anchor="center", width=4,
+                      font="SunValleyCaptionFont").grid(row=0, column=c, pady=(0, 2))
+        self.cells: list[ttk.Button] = []
+        for r in range(6):
+            for c in range(7):
+                b = ttk.Button(self.grid_frame, width=3, style="Toolbutton")
+                b.grid(row=r + 1, column=c, padx=1, pady=1)
+                self.cells.append(b)
+        # fix the cell size so empty cells can be hidden without the grid jumping
+        top.update_idletasks()
+        cw, ch = self.cells[0].winfo_reqwidth(), self.cells[0].winfo_reqheight()
+        for c in range(7):
+            self.grid_frame.columnconfigure(c, minsize=cw + 2)
+        for r in range(1, 7):
+            self.grid_frame.rowconfigure(r, minsize=ch + 2)
+        self._render()
+
+        top.update_idletasks()
+        x = self.entry.winfo_rootx()
+        y = self.entry.winfo_rooty() + self.entry.winfo_height() + 4
+        top.geometry(f"+{x}+{y}")
+        top.deiconify()
+        top.lift()
+        top.bind("<Escape>", lambda e: self.close())
+        top.bind("<ButtonPress-1>", self._maybe_close, add="+")
+        top.grab_set()
+        top.focus_set()
+
+    def _maybe_close(self, event) -> None:
+        top = self.popup
+        if top is None:
+            return
+        x, y = event.x_root, event.y_root
+        inside = (top.winfo_rootx() <= x < top.winfo_rootx() + top.winfo_width()
+                  and top.winfo_rooty() <= y < top.winfo_rooty() + top.winfo_height())
+        if not inside:
+            self.close()
+
+    def close(self) -> None:
+        if self.popup is not None:
+            self.popup.grab_release()
+            self.popup.destroy()
+            self.popup = None
+            self.entry.focus_set()
+
+    def _move(self, months: int) -> None:
+        y, m = self.shown
+        idx = y * 12 + (m - 1) + months
+        y, m = divmod(idx, 12)
+        if self.min_year <= y <= self.max_year:
+            self.shown = (y, m + 1)
+            self._render()
+
+    def _render(self) -> None:
+        y, m = self.shown
+        self.title.configure(text=f"{calendar.month_name[m]} {y}")
+        weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(y, m)
+        weeks += [[0] * 7] * (6 - len(weeks))
+        for i, day in enumerate(d for w in weeks for d in w):
+            b = self.cells[i]
+            if day == 0:
+                b.grid_remove()
+                continue
+            b.grid()
+            sel = date(y, m, day) == self.selected
+            b.configure(text=str(day), style="Accent.TButton" if sel else "Toolbutton",
+                        command=lambda d=date(y, m, day): self._pick(d))
+
+    def _pick(self, d: date) -> None:
+        self.set(d)
+        self.close()
