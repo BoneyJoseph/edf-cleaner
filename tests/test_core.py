@@ -418,3 +418,89 @@ def test_discontinuous_timing_survives(edf_factory, tmp_path):
     for r in range(6):   # record time stamps still there
         off = h.header_bytes + r * h.record_size + 2 * 2 * 128
         assert p.read_bytes()[off:off + 4].startswith(f"+{r}\x14".encode())
+
+
+# --- audit fixes --------------------------------------------------------------
+
+def test_annotation_channel_without_edfplus_marker(edf_factory, tmp_path):
+    """Some exporters write an 'EDF Annotations' channel but forget 'EDF+C'."""
+    p = edf_factory(edfplus=True, reserved="", annotations=[(1, "Jane Doe note")])
+    assert not read_header(p).is_edfplus
+    s = core.scan([p])
+    assert s.annotated == 1
+    res = run_batch(tmp_path, Options(remove_annotations=True))
+    assert res.ok[0].annotations_found == 1 and res.ok[0].annotations_removed == 1
+    assert b"Jane Doe" not in p.read_bytes()
+
+
+def test_annotation_channel_without_stamps_blanked_when_not_edfplus(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, reserved="", annotations=[(1, "Jane Doe note")])
+    h = read_header(p)
+    data = bytearray(p.read_bytes())
+    off = h.header_bytes + 2 * 2 * 128            # record 0, annotation channel
+    data[off] = ord("Z")                           # no valid time stamp
+    p.write_bytes(bytes(data))
+    res = run_batch(tmp_path, Options(remove_annotations=True))
+    assert res.ok and b"Jane Doe" not in p.read_bytes()
+
+
+def _fail_read_back(monkeypatch):
+    orig = core.read_header
+    calls = {"n": 0}
+
+    def flaky(path):
+        calls["n"] += 1
+        if calls["n"] >= 2:                         # 1st = plan, 2nd = read-back
+            raise core.EDFFormatError("simulated read-back failure")
+        return orig(path)
+    monkeypatch.setattr(core, "read_header", flaky)
+
+
+def test_failure_after_writing_is_reported_as_changed(edf_factory, tmp_path, monkeypatch):
+    p = edf_factory()
+    before = p.read_bytes()
+    _fail_read_back(monkeypatch)
+    res = run_batch(tmp_path, Options(subject_id="S1"))
+    f = res.failed[0]
+    assert f.changed is True and "read-back" in f.error
+    assert p.read_bytes() != before                 # it really was changed
+
+
+def test_failure_in_copy_mode_leaves_original_and_no_copy(edf_factory, tmp_path, monkeypatch):
+    p = edf_factory("rec.edf")
+    before = p.read_bytes()
+    _fail_read_back(monkeypatch)
+    res = run_batch(tmp_path, Options(subject_id="S1", make_copy=True))
+    assert res.failed[0].changed is False
+    assert p.read_bytes() == before
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["rec.edf"]   # no bad copy left
+
+
+def test_failure_before_writing_is_unchanged(edf_factory, tmp_path, monkeypatch):
+    p = edf_factory()
+    before = p.read_bytes()
+    monkeypatch.setattr(core, "new_signal_header",
+                        lambda h: (_ for _ in ()).throw(ValueError("boom")))
+    res = run_batch(tmp_path, Options())
+    assert res.failed[0].changed is False and p.read_bytes() == before
+
+
+def test_truncated_final_record_annotations_removed(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, n_records=6, annotations=[(5, "Jane Doe late")])
+    h = read_header(p)
+    data = p.read_bytes()
+    # keep record 5 only up to the end of its annotation text (cut the remainder)
+    cut = h.header_bytes + 5 * h.record_size + 2 * 2 * 128 + 30
+    p.write_bytes(data[:cut])
+    assert b"Jane Doe" in p.read_bytes()
+    res = run_batch(tmp_path, Options(remove_annotations=True))
+    assert res.ok and b"Jane Doe" not in p.read_bytes()
+    assert len(p.read_bytes()) == cut               # size unchanged
+
+
+def test_version_has_single_source():
+    from pathlib import Path
+    import edf_deid
+    toml = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    assert 'dynamic = ["version"]' in toml and 'attr = "edf_deid.__version__"' in toml
+    assert edf_deid.__version__.count(".") == 2

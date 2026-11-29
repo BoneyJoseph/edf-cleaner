@@ -7,7 +7,8 @@ import sys
 from datetime import date
 
 from . import APP_NAME, __version__
-from .core import Options, find_edf_files, plan, run_batch, validate_subject_id
+from .core import (Options, check_year, find_edf_files, plan, run_batch,
+                   validate_subject_id)
 
 
 def _date(text: str) -> date:
@@ -60,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
                    make_copy=a.copy, recursive=a.recursive)
     try:
         validate_subject_id(opts.subject_id)
+        check_year(opts.target_date)
         files = find_edf_files(a.folder, opts)
     except (ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
@@ -86,17 +88,24 @@ def main(argv: list[str] | None = None) -> int:
             print("Cancelled.")
             return 1
 
-    res = run_batch(a.folder, opts, files=files)
+    try:
+        res = run_batch(a.folder, opts, files=files)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     if res.aborted:
         print(f"error: {res.aborted}", file=sys.stderr)
         return 2
     for f in res.files:
         if f.error:
-            print(f"FAIL  {f.source.name}: {f.error}")
+            state = ("the file may be partly changed - check it" if f.changed
+                     else "file left unchanged")
+            print(f"FAIL  {f.source.name}: {f.error} ({state})")
         else:
             note = ""
             if f.annotations_found and not f.annotations_removed:
-                note = f"  ({f.annotations_found} annotation(s) kept - review for names)"
+                note = (f"  ({f.annotations_found} annotation(s) kept - review for "
+                        "names or dates)")
             print(f"DONE  {f.output.name}{note}")
     print(f"{len(res.ok)} done, {len(res.failed)} failed.")
     return 0 if not res.failed else 3

@@ -56,7 +56,19 @@ MAX_SUBJECT_ID_LEN = 80 - len(" X X X")
 
 
 class EDFFormatError(ValueError):
-    """The file is not a valid EDF/EDF+ file (nothing was written)."""
+    """The file is not a valid EDF/EDF+ file, or a check failed."""
+
+
+class WriteFailure(Exception):
+    """Something failed after writing had started.
+
+    `original_changed` is True when the original file may already be partly
+    rewritten (overwrite mode). In copy mode the original is never touched and
+    an unfinished copy is deleted, so it is always False there."""
+
+    def __init__(self, message: str, original_changed: bool):
+        super().__init__(message)
+        self.original_changed = original_changed
 
 
 # --- header parsing ---------------------------------------------------------
@@ -295,33 +307,53 @@ def _count_tal_texts(block: bytes) -> int:
     return n
 
 
-def _scrub_annotation_block(block: bytes, keep_timekeeping: bool) -> bytes:
+def _scrub_annotation_block(block: bytes, keep_timekeeping: bool,
+                            strict: bool = True) -> bytes:
     """Remove every annotation text, keeping only the timekeeping TAL
-    ("+onset\\x14\\x14\\x00") that EDF+ requires at the start of each record."""
+    ("+onset\\x14\\x14\\x00") that EDF+ requires at the start of each record.
+
+    strict=False (annotation channel in a file without the EDF+ marker, or a
+    record cut short at the end of a truncated file): if there is no usable
+    time stamp, the whole block is blanked instead of refusing the file."""
     if not keep_timekeeping:
         return bytes(len(block))
     end = block.find(b"\x00")
     first = block[:end if end >= 0 else len(block)]
     onset = first.split(b"\x14", 1)[0]
-    if onset[:1] not in (b"+", b"-"):
-        raise EDFFormatError("EDF+ annotation record lacks a timekeeping stamp")
     new = onset + b"\x14\x14\x00"
+    if onset[:1] not in (b"+", b"-") or end < 0:
+        if strict:
+            raise EDFFormatError("EDF+ annotation record lacks a timekeeping stamp")
+        return bytes(len(block))
     if len(new) > len(block):
-        raise EDFFormatError("annotation signal too short for timekeeping stamp")
+        if strict:
+            raise EDFFormatError("annotation signal too short for timekeeping stamp")
+        return bytes(len(block))
     return new.ljust(len(block), b"\x00")
 
 
-def _annotation_spans(h: EDFHeader) -> Iterable[tuple[int, int, bool]]:
-    """(file offset, length, is_first_annotation_signal) for every record."""
+def _annotation_spans(h: EDFHeader) -> Iterable[tuple[int, int, bool, bool]]:
+    """(file offset, length, is_first_annotation_signal, cut_short) for every
+    record, including a final record cut short in a truncated file (only the
+    bytes that exist on disk)."""
     offsets, pos = [], 0
     for n in h.samples_per_record:
         offsets.append(pos)
         pos += 2 * n
     ann = h.annotation_signals
-    for r in range(h.complete_records):
+    if not ann or h.record_size == 0:
+        return
+    records = h.complete_records
+    partial = ((h.file_size - h.header_bytes) % h.record_size != 0
+               and (h.n_records < 0 or records < h.n_records))
+    for r in range(records + (1 if partial else 0)):
         base = h.header_bytes + r * h.record_size
         for k, s in enumerate(ann):
-            yield base + offsets[s], 2 * h.samples_per_record[s], k == 0
+            start, full = base + offsets[s], 2 * h.samples_per_record[s]
+            length = min(full, h.file_size - start)
+            if length <= 0:
+                continue
+            yield start, length, k == 0, length < full
 
 
 def count_annotations(h: EDFHeader) -> int:
@@ -329,7 +361,7 @@ def count_annotations(h: EDFHeader) -> int:
         return 0
     n = 0
     with open(h.path, "rb") as f:
-        for off, length, _ in _annotation_spans(h):
+        for off, length, _first, _cut in _annotation_spans(h):
             f.seek(off)
             n += _count_tal_texts(f.read(length))
     return n
@@ -367,6 +399,7 @@ class FileResult:
     annotations_removed: int = 0
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
+    changed: bool = False   # failed, and the original may be partly rewritten
 
 
 @dataclass
@@ -484,10 +517,11 @@ def _annotation_patches(h: EDFHeader) -> list[tuple[int, bytes]]:
     text. Raises before anything is written if a record is malformed."""
     patches = []
     with open(h.path, "rb") as f:
-        for off, length, first in _annotation_spans(h):
+        for off, length, first, cut in _annotation_spans(h):
             f.seek(off)
             old = f.read(length)
-            new = _scrub_annotation_block(old, keep_timekeeping=first)
+            new = _scrub_annotation_block(old, keep_timekeeping=first,
+                                          strict=h.is_edfplus and not cut)
             if new != old:
                 patches.append((off, new))
     return patches
@@ -538,19 +572,21 @@ def _set_windows_creation_time(path: Path, when: float | None) -> None:
 def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
     h, res = item.header, FileResult(item.path)
     # Everything that can fail on bad input happens before the first write.
+    # Annotation channels are handled wherever they occur, even in files that
+    # lack the 'EDF+C' marker (some exporters forget it).
     block = new_header_block(h, item.new_start, opts)
     sig_block = new_signal_header(h)
-    res.annotations_found = count_annotations(h) if h.is_edfplus else 0
-    patches = (_annotation_patches(h)
-               if opts.remove_annotations and h.is_edfplus else [])
+    res.annotations_found = count_annotations(h)
+    patches = _annotation_patches(h) if opts.remove_annotations else []
 
     dst = output_path_for(item.path, opts)
-    work = dst
-    if opts.make_copy:
-        work = dst.with_name(dst.name + ".part")
-        shutil.copyfile(item.path, work)   # copyfile: don't carry timestamps over
+    work = dst.with_name(dst.name + ".part") if opts.make_copy else dst
+    written = replaced = False
     try:
+        if opts.make_copy:
+            shutil.copyfile(item.path, work)   # copyfile: don't carry timestamps over
         with open(work, "r+b") as f:
+            written = True
             f.seek(0)
             f.write(block)
             if sig_block != h.signal_raw:
@@ -563,19 +599,26 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
             os.fsync(f.fileno())
         if work != dst:
             os.replace(work, dst)
-    except BaseException:
-        if work != dst and work.exists():
-            work.unlink()
-        raise
-    if opts.remove_annotations and h.is_edfplus:
+            replaced = True
+        # read back and confirm the file now says exactly what we intended
+        check = read_header(dst)
+        if check.raw != block or check.signal_raw != sig_block:
+            raise EDFFormatError("verification failed: header differs after writing")
+        if check.labels != h.labels or check.samples_per_record != h.samples_per_record:
+            raise EDFFormatError("verification failed: channel definitions changed")
+    except BaseException as e:
+        if opts.make_copy:   # never leave an unfinished or unverified copy behind
+            for leftover in ([work] + ([dst] if replaced else [])):
+                try:
+                    if leftover != item.path and leftover.exists():
+                        leftover.unlink()
+                except OSError:
+                    pass
+        if not isinstance(e, Exception):
+            raise
+        raise WriteFailure(str(e), original_changed=written and not opts.make_copy) from e
+    if opts.remove_annotations:
         res.annotations_removed = res.annotations_found
-
-    # read back and confirm the header now says what we intended
-    check = read_header(dst)
-    if check.raw != block or check.signal_raw != sig_block:
-        raise EDFFormatError("verification failed: header differs after writing")
-    if check.labels != h.labels or check.samples_per_record != h.samples_per_record:
-        raise EDFFormatError("verification failed: channel definitions changed")
     res.output = dst
     try:
         stamp_file_times(dst)
@@ -593,6 +636,7 @@ class ScanSummary:
     files: list[Path] = field(default_factory=list)
     edfplus: int = 0
     plain: int = 0
+    annotated: int = 0      # files with an 'EDF Annotations' channel
     bad: list[tuple[Path, str]] = field(default_factory=list)
 
     @property
@@ -614,6 +658,8 @@ def scan(files: list[Path], should_stop: Callable[[], bool] | None = None) -> Sc
             out.edfplus += 1
         else:
             out.plain += 1
+        if h.annotation_signals:
+            out.annotated += 1
     return out
 
 
@@ -642,7 +688,10 @@ def run_batch(folder: str | os.PathLike, opts: Options,
             continue
         try:
             result.files.append(deidentify_file(item, opts))
-        except Exception as e:  # report and keep going with the other files
+        except WriteFailure as e:   # report and keep going with the other files
+            result.files.append(FileResult(item.path, error=str(e),
+                                           changed=e.original_changed))
+        except Exception as e:      # failed before anything was written
             result.files.append(FileResult(item.path, error=str(e)))
     if progress and not result.cancelled:
         progress(total, total, "")

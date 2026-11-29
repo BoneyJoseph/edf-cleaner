@@ -10,22 +10,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read      # only the release job below may write
 
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install
+      - name: Install (pinned build tools)
         run: |
           python -m pip install --upgrade pip
-          pip install . pyinstaller
+          pip install -r packaging/requirements-build.txt
+          pip install --no-deps .
 
       - name: Read app version
         id: ver
@@ -86,7 +87,7 @@ jobs:
             Get-Process -Name 'BNEL EDF Cleaner' -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; if (-not $_.WaitForExit(5000)) { $_.Kill() } }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: BNEL-EDF-Cleaner-${{ steps.ver.outputs.version }}-Windows-x64
           path: |
@@ -95,15 +96,26 @@ jobs:
           if-no-files-found: error
           retention-days: 3   # keeps artifact storage small once the repo is private
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-screenshot
           path: screenshots/*.png
           retention-days: 3
 
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  release:
+    # only for version tags; the only job allowed to write to the repo
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: BNEL-EDF-Cleaner-*-Windows-x64
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/*.zip

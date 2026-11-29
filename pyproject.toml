@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edf-cleaner"
-version = "2.1.0"
+dynamic = ["version"]   # single source: src/edf_deid/__init__.py
 description = "De-identify EDF/EDF+ files: patient, recording, date/time and annotations"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,6 +20,9 @@ edf-deid = "edf_deid.cli:main"
 
 [project.gui-scripts]
 edf-cleaner = "edf_deid.gui:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "edf_deid.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

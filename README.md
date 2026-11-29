@@ -11,11 +11,11 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 
 | Part of the file | What happens |
 |---|---|
-| Patient field (MRN, sex, birthdate, name) | Replaced with your **Subject ID** (or `X`). Sex and birthdate are removed (`X`) unless you tick: **Keep patient sex** and/or **Keep age at recording** (EDF+ only). Age is kept by moving the birthdate by the same number of days as the recording date, so the age stays exact but the real birthdate is hidden. Ages 90 and over are always removed. |
+| Patient field (MRN, sex, birthdate, name) | Replaced with your **Subject ID** (or `X`). Sex and birthdate are removed (`X`) unless you tick: **Keep patient sex** and/or **Keep age at recording** (EDF+ only). Age is kept by moving the birthdate by the same number of days as the recording date, so the age stays exact but the real birthdate is hidden. Ages 90 and over are always removed. With several recordings of one patient, each file's age is exact, but the shifted birthdates differ slightly between files (by the days between recordings). |
 | Recording field (start date, hospital code, technician, equipment) | Cleared. EDF+ files get `Startdate <new date> X X X`, as the standard requires. |
 | Start date | Set to **2000-01-01** (default) or the date you pick, for every file. |
 | Start time | **Kept as is.** |
-| EDF+ annotations | **Kept as is** (the app reports how many there are). Optional: **Remove all EDF+ annotations**. Record timing stamps are kept, so the file stays valid. |
+| EDF+ annotations | **Kept as is** (the app reports how many there are; hand-typed text can contain names or dates). Optional: **Remove all annotations**. Record timing stamps are kept, so the file stays valid. Any channel named `EDF Annotations` is handled, even in files whose exporter forgot the `EDF+C` marker, and also in a last record cut short by truncation. |
 | Reserved fields (header and per channel) | Cleared, because some systems store vendor text there. EDF+ files keep their `EDF+C` / `EDF+D` marker exactly, so continuous vs interrupted timing is preserved. |
 | Channel names, units, ranges, filters, signal data | **Never changed.** Checked byte for byte after every file. |
 | Windows file dates | Created / modified / accessed are set to the moment the file was de-identified, so they no longer hint at the recording date. |
@@ -25,11 +25,13 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 * **Choose files:** drag a folder onto the window, or use **Import folder** (one folder, with
   optional subfolders). **Add files** picks individual `.edf` files.
 * The **Source** card checks the headers right away: how many files, EDF+ vs EDF, and a
-  ⚠ count of files that can't be read (hover or click it for the reasons). The EDF+
-  options grey out when the selection has no EDF+ files.
+  ⚠ count of files that can't be read (hover or click it for the reasons). Keep sex /
+  age grey out when the selection has no EDF+ files; Remove annotations greys out when
+  no file has an annotation channel.
 * The main button, **Clean** (as in BNEL Dicom Cleaner), says exactly what will happen
   ("Clean 12 files" / "Clean 12 files as copies"). While it runs, the button becomes
-  **Cancel** with a spinner beside it, and the status bar shows "Cleaning 3 of 12…". **Cancel** stops between files, so no file is left half-written.
+  **Cancel** with a spinner beside it, and the status bar shows "Cleaning 3 of 12…".
+  **Cancel** stops between files, so no file is left half-written.
   **Open folder** opens the folder in Explorer.
 * Look and banner match BNEL Dicom Cleaner: light theme, sage accent, and the
   "Research use only · Not a certified de-identification tool" banner.
@@ -46,15 +48,21 @@ By default the originals are **overwritten**, after a confirmation prompt. Tick
 * All header fields are written as fixed-width ASCII bytes, so a field can never spill
   into the next one. Non-ASCII or too-long Subject IDs are refused before anything is
   written.
-* After writing, the header is read back and compared byte by byte.
-* Copies are written to `*.part` first and renamed only when complete.
+* After writing, the header is read back and compared byte by byte, including the
+  channel definitions.
+* Copies are written to `*.part` first and renamed only when complete; a copy that fails
+  its check is deleted, so no unfinished copy is left behind.
 * When removing annotations, every record is checked before the first byte is written,
   so a malformed file is skipped rather than left half-cleaned.
+* The final summary separates files that failed **before** anything was written (left
+  unchanged) from the rare case of a failure **after** writing had started in overwrite
+  mode (flagged as "may be partly changed - check these files").
 
 ## Download (Windows)
 
-Download `BNEL-EDF-Cleaner-<version>-Windows-x64.zip` from **Releases**, or from the
-latest **Actions → Build Windows app** run (kept for 3 days). The `.sha256` file next to
+Download `BNEL-EDF-Cleaner-<version>-Windows-x64.zip` from the latest
+**Actions → Build Windows app** run (kept for 3 days), or from **Releases** once a version
+has been tagged. The `.sha256` file next to
 it holds the checksum. Unzip it anywhere (it contains a `BNEL EDF Cleaner <version>`
 folder) and run `BNEL EDF Cleaner.exe`. Keep the whole folder together. The exe's
 Properties → Details show the version. Each build also starts the app on a Windows
@@ -93,12 +101,19 @@ pytest
 ```
 
 The tests build synthetic EDF/EDF+ files byte by byte and also round-trip files
-written by **pyedflib**, read back with **pyedflib** and **MNE**. No real recordings are
-used, and `.gitignore` blocks `*.edf` so none can be committed by accident.
+written by **pyedflib**, read back with **pyedflib** and **MNE**. `tests/test_gui.py`
+drives the window itself (button states, scanning, Cancel, summaries); it needs a display,
+so it runs on the Windows test machines and is skipped on Linux (run it locally with
+`xvfb-run pytest`). No real recordings are used, and `.gitignore` blocks `*.edf` so none
+can be committed by accident.
 
-Releases: bump `version` in `pyproject.toml` and `src/edf_deid/__init__.py`, then
-`git tag v2.x.y && git push --tags`. GitHub Actions builds the Windows zip and attaches
-it to the release.
+**Version:** set only in `src/edf_deid/__init__.py` (the package reads it from there).
+**Release:** `git tag v2.x.y && git push --tags`; GitHub Actions builds the Windows zip and
+attaches it with its checksum to a Release.
+
+**Build tools** are pinned in `packaging/requirements-build.txt`, and the GitHub Actions
+steps are pinned to exact commits, so builds only change when this repo changes. Only the
+release job has permission to write to the repo.
 
 ## Theme
 

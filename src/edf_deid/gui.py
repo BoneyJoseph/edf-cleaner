@@ -87,6 +87,8 @@ class App(ttk.Frame):
         self.sel_files: list[Path] | None = None     # None = folder mode
         self._setting_path = False
         self._scan_job = None
+        self._scan_running = False
+        self._polling = False
         self.last_output_dir: Path | None = None
 
         self.v_folder = tk.StringVar()
@@ -212,6 +214,8 @@ class App(ttk.Frame):
                             "stays exact. Ages of 90 and over are removed.")
         self._plus_tip = Tooltip(plus, lambda: "This selection has no EDF+ files."
                                  if self._no_plus() else "")
+        Tooltip(self.k_annot, lambda: "None of the selected files has an annotation "
+                "channel." if self._no_annotations() else "")
 
         # --- command row ---
         cmd = ttk.Frame(self)
@@ -319,7 +323,16 @@ class App(ttk.Frame):
             self._use_files(edfs)
         else:
             self._note(self.l_source, "Drop one folder, or .edf files", error=True)
+            self.after(2500, self._restore_source_note)
         return event.action
+
+    def _restore_source_note(self) -> None:
+        if self._scan_running:
+            self._note(self.l_source, "Checking files…")
+        elif self.summary is not None:
+            self._scan_done(self.summary, None)
+        else:
+            self._schedule_scan()
 
     # ======================================================================
     # background scan of the selection (headers only)
@@ -334,6 +347,7 @@ class App(ttk.Frame):
         self.scan_token += 1
         token = self.scan_token
         self.summary = None
+        self._scan_running = False
         folder = self.v_folder.get().strip()
         if self.sel_files is None and not folder:
             self._scan_message("Drop a folder here, or use Import folder"
@@ -354,8 +368,15 @@ class App(ttk.Frame):
                 self.queue.put(("scan", token, summary, None))
             except OSError as e:
                 self.queue.put(("scan", token, None, str(e)))
+        self._scan_running = True
         threading.Thread(target=work, daemon=True).start()
-        self.after(40, self._poll)
+        self._ensure_polling()
+
+    def _ensure_polling(self) -> None:
+        """One poll loop at a time; it runs while a scan or a clean is active."""
+        if not self._polling:
+            self._polling = True
+            self.after(40, self._poll)
 
     def _scan_message(self, text: str, error: bool = False) -> None:
         self._note(self.l_source, text, error)
@@ -411,14 +432,20 @@ class App(ttk.Frame):
         s = self.summary
         return bool(s and s.valid and not s.edfplus)
 
+    def _no_annotations(self) -> bool:
+        s = self.summary
+        return bool(s and s.valid and not s.annotated)
+
     def _refresh(self) -> None:
         busy = self.worker is not None
         for w in self._inputs:
             w.state(["disabled"] if busy else ["!disabled"])
         if not busy:
-            if self._no_plus():
-                for w in (self.k_sex, self.k_age, self.k_annot):
+            if self._no_plus():                  # sex/age live in EDF+ subfields
+                for w in (self.k_sex, self.k_age):
                     w.state(["disabled"])
+            if self._no_annotations():           # no annotation channel anywhere
+                self.k_annot.state(["disabled"])
             if self.sel_files is not None:
                 self.k_recursive.state(["disabled"])
             if not self._output_dir():
@@ -533,7 +560,7 @@ class App(ttk.Frame):
         self._show_activity(True, len(files))
         self._refresh()
         self.worker.start()
-        self.after(40, self._poll)
+        self._ensure_polling()
 
     def _cancel(self) -> None:
         self.stop_event.set()
@@ -566,6 +593,7 @@ class App(ttk.Frame):
                 if kind == "scan":
                     _, token, summary, error = msg
                     if token == self.scan_token:
+                        self._scan_running = False
                         self._scan_done(summary, error)
                 elif kind == "progress":
                     _, i, n, _name = msg
@@ -581,11 +609,10 @@ class App(ttk.Frame):
                     messagebox.showerror(APP_NAME, msg[1], parent=self.root)
         except queue.Empty:
             pass
-        if self.worker is not None or self._scan_pending():
+        if self.worker is not None or self._scan_running:
             self.after(40, self._poll)
-
-    def _scan_pending(self) -> bool:
-        return self.summary is None and self.l_source.cget("text") == "Checking files…"
+        else:
+            self._polling = False
 
     def _finish(self, res: BatchResult) -> None:
         self.worker = None
@@ -597,6 +624,8 @@ class App(ttk.Frame):
                                  parent=self.root)
             return
         ok, bad = res.ok, res.failed
+        bad_changed = [f for f in bad if f.changed]
+        bad_same = [f for f in bad if not f.changed]
         not_done = res.total - len(res.files)
         verb = "cleaned (as copies)" if self.v_copy.get() else "cleaned"
         parts = ["Stopped" if res.cancelled else "Done", f"{len(ok):,} cleaned"]
@@ -614,7 +643,7 @@ class App(ttk.Frame):
             lines.append(f"\n{_plural(len(kept), 'file')} contain EDF+ annotations "
                          f"({sum(f.annotations_found for f in kept):,} in total), kept "
                          "unchanged. If they were typed by hand, check them for names "
-                         "before sharing.")
+                         "or dates before sharing.")
         removed = sum(f.annotations_removed for f in ok)
         if removed:
             lines.append(f"\n{_plural(removed, 'EDF+ annotation')} removed.")
@@ -622,11 +651,17 @@ class App(ttk.Frame):
         if warned:
             lines.append(f"\n{_plural(len(warned), 'file')} cleaned, but:")
             lines += [f"• {f.source.name}: {w}" for f in warned[:6] for w in f.warnings]
-        if bad:
-            lines.append(f"\n{_plural(len(bad), 'file')} skipped and left unchanged:")
-            lines += [f"• {f.source.name}: {f.error}" for f in bad[:10]]
-            if len(bad) > 10:
-                lines.append(f"…and {len(bad) - 10:,} more")
+        if bad_changed:
+            lines.append(f"\n{_plural(len(bad_changed), 'file')} failed after writing "
+                         "had started and may be partly changed. Check these files:")
+            lines += [f"• {f.source.name}: {f.error}" for f in bad_changed[:10]]
+            if len(bad_changed) > 10:
+                lines.append(f"…and {len(bad_changed) - 10:,} more")
+        if bad_same:
+            lines.append(f"\n{_plural(len(bad_same), 'file')} skipped and left unchanged:")
+            lines += [f"• {f.source.name}: {f.error}" for f in bad_same[:10]]
+            if len(bad_same) > 10:
+                lines.append(f"…and {len(bad_same) - 10:,} more")
         lines.append("\nOpen the folder now?")
         if messagebox.askyesno(APP_NAME, "\n".join(lines), parent=self.root,
                                icon="warning" if bad or res.cancelled else "info",

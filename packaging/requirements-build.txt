@@ -1,0 +1,10 @@
+# Exact versions for the Windows build, so a new release of any tool can't
+# change a build without a code change. Update deliberately, then test.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+altgraph==0.17.5
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
+packaging==26.4
+setuptools==84.2.1
+tkinterdnd2==0.7.0

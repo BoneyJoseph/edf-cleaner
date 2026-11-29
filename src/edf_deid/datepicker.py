@@ -109,8 +109,14 @@ class DatePicker(ttk.Frame):
         self._render()
 
         top.update_idletasks()
+        w, hgt = top.winfo_reqwidth(), top.winfo_reqheight()
+        sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
         x = self.entry.winfo_rootx()
         y = self.entry.winfo_rooty() + self.entry.winfo_height() + 4
+        if y + hgt > sh - 8:              # no room below: open above the field
+            y = self.entry.winfo_rooty() - hgt - 4
+        x = max(8, min(x, sw - w - 8))
+        y = max(8, y)
         top.geometry(f"+{x}+{y}")
         top.deiconify()
         top.lift()

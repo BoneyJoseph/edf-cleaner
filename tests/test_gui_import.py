@@ -61,3 +61,11 @@ def test_version_info_file(tmp_path):
     text = out.read_text()
     assert f"'{edf_deid.__version__}'" in text and "BNEL EDF Cleaner" in text
     assert "Copyright" not in text
+
+
+def test_cli_out_of_range_date_is_a_clean_error(tmp_path, capsys):
+    from conftest import make_edf
+    from edf_deid.cli import main
+    make_edf(tmp_path / "a.edf")
+    assert main([str(tmp_path), "-d", "2100-01-01", "-n"]) == 2
+    assert "between 1985 and 2084" in capsys.readouterr().err
