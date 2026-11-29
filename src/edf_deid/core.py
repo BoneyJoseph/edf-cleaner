@@ -74,6 +74,14 @@ class EDFHeader:
     is_edfplus: bool
     start: datetime | None      # None if the stored date/time is unreadable
     start_error: str | None = None
+    signal_raw: bytes = b""     # per-channel header (ns * 256 bytes), unmodified
+
+    @property
+    def signal_reserved_offset(self) -> int:
+        """File offset of the per-channel 'reserved' fields (32 bytes each), which
+        come last in the per-channel header, after label, transducer, physical
+        dimension, physical/digital min/max, prefiltering and samples per record."""
+        return FIXED_HEADER + self.ns * (16 + 80 + 8 * 5 + 80 + 8)
 
     @property
     def record_size(self) -> int:
@@ -187,7 +195,7 @@ def read_header(path: str | os.PathLike) -> EDFHeader:
         start, err = None, str(e)
 
     return EDFHeader(path, size, raw, ns, header_bytes, n_records, labels,
-                     spr, is_plus, start, err)
+                     spr, is_plus, start, err, signal_raw=sig)
 
 
 # --- new field values -------------------------------------------------------
@@ -447,6 +455,11 @@ def new_header_block(h: EDFHeader, new_start: datetime, opts: Options) -> bytes:
     sex, birth = research_subfields(h, new_start, opts.keep_sex, opts.keep_age)
     block[PATIENT] = build_patient_field(sid, h.is_edfplus, sex, birth)
     block[RECORDING] = build_recording_field(new_start, h.is_edfplus)
+    # reserved field: EDF+ keeps exactly its 'EDF+C' / 'EDF+D' marker (it says
+    # whether the recording has gaps); any vendor text after it, or anything in
+    # a plain EDF file's reserved field, is blanked.
+    marker = h.raw[RESERVED][:5] if h.is_edfplus else b""
+    block[RESERVED] = marker.ljust(44, b" ")
     s = new_start
     block[STARTDATE] = f"{s.day:02d}.{s.month:02d}.{s.year % 100:02d}".encode()
     block[STARTTIME] = f"{s.hour:02d}.{s.minute:02d}.{s.second:02d}".encode()
@@ -454,6 +467,16 @@ def new_header_block(h: EDFHeader, new_start: datetime, opts: Options) -> bytes:
     # unless the CLI's --clear-time was used; an unreadable time becomes 00.00.00)
     assert len(block) == FIXED_HEADER
     return bytes(block)
+
+
+def new_signal_header(h: EDFHeader) -> bytes:
+    """Per-channel header with only the 32-byte 'reserved' fields blanked.
+    Channel labels, transducer, units, ranges, filters and samples per record
+    are copied byte for byte."""
+    keep = h.signal_reserved_offset - FIXED_HEADER
+    out = h.signal_raw[:keep] + b" " * (32 * h.ns)
+    assert len(out) == len(h.signal_raw)
+    return out
 
 
 def _annotation_patches(h: EDFHeader) -> list[tuple[int, bytes]]:
@@ -516,6 +539,7 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
     h, res = item.header, FileResult(item.path)
     # Everything that can fail on bad input happens before the first write.
     block = new_header_block(h, item.new_start, opts)
+    sig_block = new_signal_header(h)
     res.annotations_found = count_annotations(h) if h.is_edfplus else 0
     patches = (_annotation_patches(h)
                if opts.remove_annotations and h.is_edfplus else [])
@@ -529,6 +553,9 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
         with open(work, "r+b") as f:
             f.seek(0)
             f.write(block)
+            if sig_block != h.signal_raw:
+                f.seek(h.signal_reserved_offset)
+                f.write(sig_block[h.signal_reserved_offset - FIXED_HEADER:])
             for off, data in patches:
                 f.seek(off)
                 f.write(data)
@@ -545,8 +572,10 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
 
     # read back and confirm the header now says what we intended
     check = read_header(dst)
-    if check.raw != block:
+    if check.raw != block or check.signal_raw != sig_block:
         raise EDFFormatError("verification failed: header differs after writing")
+    if check.labels != h.labels or check.samples_per_record != h.samples_per_record:
+        raise EDFFormatError("verification failed: channel definitions changed")
     res.output = dst
     try:
         stamp_file_times(dst)

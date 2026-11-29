@@ -18,7 +18,7 @@ def make_edf(path: Path, *, edfplus=False, n_data=2, n_records=6, spr=128,
              record_duration=1, ann_spr=60, annotations=(),
              patient=b"MRN12345 M 01-JAN-1970 Doe_John", recording=None,
              startdate="05.03.19", starttime="22.15.30", n_records_field=None,
-             seed=0) -> Path:
+             seed=0, reserved=None, signal_reserved="", discontinuous=False) -> Path:
     """Write a small valid EDF (or EDF+C with an annotation channel).
 
     annotations: iterable of (onset_seconds, text)."""
@@ -36,7 +36,9 @@ def make_edf(path: Path, *, edfplus=False, n_data=2, n_records=6, spr=128,
     hdr = b"0       "
     hdr += patient.ljust(80, b" ") if isinstance(patient, bytes) else _f(patient, 80)
     hdr += _f(recording, 80) + _f(startdate, 8) + _f(starttime, 8)
-    hdr += _f(256 * (ns + 1), 8) + _f("EDF+C" if edfplus else "", 44)
+    if reserved is None:
+        reserved = ("EDF+D" if discontinuous else "EDF+C") if edfplus else ""
+    hdr += _f(256 * (ns + 1), 8) + _f(reserved, 44)
     hdr += _f(n_records if n_records_field is None else n_records_field, 8)
     hdr += _f(record_duration, 8) + _f(ns, 4)
     for lab in labels:
@@ -58,7 +60,7 @@ def make_edf(path: Path, *, edfplus=False, n_data=2, n_records=6, spr=128,
     for n in sprs:
         hdr += _f(n, 8)
     for _ in labels:
-        hdr += _f("", 32)
+        hdr += _f(signal_reserved, 32)
     assert len(hdr) == 256 * (ns + 1)
 
     body = bytearray()

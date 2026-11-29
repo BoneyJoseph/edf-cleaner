@@ -16,7 +16,8 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 | Start date | Set to **2000-01-01** (default) or the date you pick, for every file. |
 | Start time | **Kept as is.** |
 | EDF+ annotations | **Kept as is** (the app reports how many there are). Optional: **Remove all EDF+ annotations**. Record timing stamps are kept, so the file stays valid. |
-| Signal data, channel labels | Never changed. |
+| Reserved fields (header and per channel) | Cleared, because some systems store vendor text there. EDF+ files keep their `EDF+C` / `EDF+D` marker exactly, so continuous vs interrupted timing is preserved. |
+| Channel names, units, ranges, filters, signal data | **Never changed.** Checked byte for byte after every file. |
 | Windows file dates | Created / modified / accessed are set to the moment the file was de-identified, so they no longer hint at the recording date. |
 
 ### Using the app

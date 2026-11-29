@@ -50,6 +50,7 @@ def test_pyedflib_roundtrip(tmp_path, plus):
             assert r.getPatientCode() == "SUBJ01"
             assert r.getTechnician() == ""
             assert r.readAnnotations()[0].size == 0
+        assert r.getSignalLabels() == ["TH0", "TH1", "TH2"]   # channel names unchanged
         for i in range(3):
             np.testing.assert_allclose(r.readSignal(i), data[i], atol=0.05)
     finally:
@@ -62,7 +63,13 @@ def test_mne_reads_result(tmp_path):
     write_with_pyedflib(p, plus=True)
     run_batch(tmp_path, Options(subject_id="SUBJ01", date_mode="shift",
                                 target_date=date(2001, 1, 1)))
+    before = mne.io.read_raw_edf(p, preload=True, verbose="error")
+    names_before, data_before = list(before.ch_names), before.get_data()
+    run_batch(tmp_path, Options(subject_id="SUBJ01", date_mode="shift",
+                                target_date=date(2001, 1, 1)))   # second run: idempotent
     raw = mne.io.read_raw_edf(p, preload=True, verbose="error")
+    assert raw.ch_names == names_before          # channel names unchanged
+    assert (raw.get_data() == data_before).all() # signals unchanged
     assert raw.info["meas_date"].date() == date(2001, 1, 1)
     assert raw.info["subject_info"].get("his_id") == "SUBJ01"
     assert len(raw.annotations) == 2      # kept: option was off

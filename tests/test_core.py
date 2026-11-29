@@ -363,3 +363,58 @@ def test_cancel_between_files(edf_factory, tmp_path):
     assert res.cancelled and res.total == 4
     assert len(res.ok) == 2
     assert (tmp_path / "d.edf").read_bytes() == before
+
+
+# --- reserved fields / channel definitions -------------------------------------
+
+def _signal_header(p: Path) -> bytes:
+    h = read_header(p)
+    return p.read_bytes()[256:h.header_bytes]
+
+
+@pytest.mark.parametrize("marker", ["EDF+C", "EDF+D"])
+def test_reserved_cleared_marker_kept(edf_factory, tmp_path, marker):
+    p = edf_factory(edfplus=True, reserved=f"{marker} Site:StMary Tech:Bob",
+                    signal_reserved="DrSmith note")
+    run_batch(tmp_path, Options(subject_id="S1"))
+    data = p.read_bytes()
+    assert field(p, core.RESERVED) == marker.ljust(44)       # marker exact, rest blank
+    assert b"StMary" not in data and b"DrSmith" not in data
+    h = read_header(p)
+    assert h.is_edfplus
+    sig = _signal_header(p)
+    assert sig[h.signal_reserved_offset - 256:] == b" " * (32 * h.ns)
+
+
+def test_plain_edf_reserved_blanked(edf_factory, tmp_path):
+    p = edf_factory(reserved="NK export v2 patient room 4")
+    run_batch(tmp_path, Options())
+    assert field(p, core.RESERVED) == " " * 44
+    assert not read_header(p).is_edfplus
+
+
+def test_channel_definitions_unchanged_byte_for_byte(edf_factory, tmp_path):
+    """Labels, transducer, units, ranges, filters and samples per record are
+    never touched - only the trailing 32-byte reserved part may change."""
+    p = edf_factory(edfplus=True, signal_reserved="vendor note", annotations=ANNS)
+    h0 = read_header(p)
+    before = _signal_header(p)
+    keep = h0.signal_reserved_offset - 256
+    run_batch(tmp_path, Options(subject_id="S1", keep_sex=True, keep_age=True,
+                                remove_annotations=True))
+    after = _signal_header(p)
+    assert after[:keep] == before[:keep]
+    h1 = read_header(p)
+    assert h1.labels == h0.labels == ["EEG C0", "EEG C1", "EDF Annotations"]
+    assert h1.samples_per_record == h0.samples_per_record
+    assert len(p.read_bytes()) == h0.file_size
+
+
+def test_discontinuous_timing_survives(edf_factory, tmp_path):
+    p = edf_factory(edfplus=True, discontinuous=True, annotations=ANNS)
+    run_batch(tmp_path, Options(remove_annotations=True))
+    assert field(p, core.RESERVED).startswith("EDF+D")
+    h = read_header(p)
+    for r in range(6):   # record time stamps still there
+        off = h.header_bytes + r * h.record_size + 2 * 2 * 128
+        assert p.read_bytes()[off:off + 4].startswith(f"+{r}\x14".encode())
