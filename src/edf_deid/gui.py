@@ -638,12 +638,11 @@ class App(ttk.Frame):
         lines = [f"{_plural(len(ok), 'file')} {verb}."]
         if res.cancelled:
             lines.append(f"\nStopped. {_plural(not_done, 'file')} were not changed.")
-        kept = [f for f in ok if f.annotations_found and not f.annotations_removed]
+        kept = [f for f in ok if f.annotation_channel and not self.v_annot.get()]
         if kept:
-            lines.append(f"\n{_plural(len(kept), 'file')} contain EDF+ annotations "
-                         f"({sum(f.annotations_found for f in kept):,} in total), kept "
-                         "unchanged. If they were typed by hand, check them for names "
-                         "or dates before sharing.")
+            lines.append(f"\n{_plural(len(kept), 'file')} have an annotation channel, "
+                         "kept unchanged. If annotations were typed by hand, check them "
+                         "for names or dates before sharing.")
         removed = sum(f.annotations_removed for f in ok)
         if removed:
             lines.append(f"\n{_plural(removed, 'EDF+ annotation')} removed.")

@@ -356,15 +356,48 @@ def _annotation_spans(h: EDFHeader) -> Iterable[tuple[int, int, bool, bool]]:
             yield start, length, k == 0, length < full
 
 
-def count_annotations(h: EDFHeader) -> int:
-    if not h.annotation_signals:
-        return 0
-    n = 0
+#: annotation blocks are read in large sequential chunks, not one request per
+#: record (each request is a round trip on a network drive)
+CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _annotation_pass(h: EDFHeader, scrub: bool) -> tuple[int, list[tuple[int, bytes]]]:
+    """Read every annotation block once. Returns (number of annotation texts,
+    patches) where patches are the (offset, new bytes) needed to remove all
+    annotation text (only when scrub=True, and only for blocks that change).
+    Raises before anything is written if an EDF+ record is malformed."""
+    count, patches = 0, []
+    group: list[tuple[int, int, bool, bool]] = []
+
+    def flush(f) -> None:
+        nonlocal count
+        if not group:
+            return
+        start = group[0][0]
+        f.seek(start)
+        buf = f.read(group[-1][0] + group[-1][1] - start)
+        for off, length, first, cut in group:
+            old = buf[off - start: off - start + length]
+            count += _count_tal_texts(old)
+            if scrub:
+                new = _scrub_annotation_block(old, keep_timekeeping=first,
+                                              strict=h.is_edfplus and not cut)
+                if new != old:
+                    patches.append((off, new))
+        group.clear()
+
     with open(h.path, "rb") as f:
-        for off, length, _first, _cut in _annotation_spans(h):
-            f.seek(off)
-            n += _count_tal_texts(f.read(length))
-    return n
+        for span in _annotation_spans(h):
+            if group and span[0] + span[1] - group[0][0] > CHUNK_BYTES:
+                flush(f)
+            group.append(span)
+        flush(f)
+    return count, patches
+
+
+def count_annotations(h: EDFHeader) -> int:
+    """Number of annotation texts (reads every record: only used when needed)."""
+    return _annotation_pass(h, scrub=False)[0] if h.annotation_signals else 0
 
 
 # --- batch planning and execution ----------------------------------------
@@ -395,7 +428,8 @@ class PlanItem:
 class FileResult:
     source: Path
     output: Path | None = None
-    annotations_found: int = 0
+    annotations_found: int = 0      # counted only when annotations are removed
+    annotation_channel: bool = False  # file has an 'EDF Annotations' channel
     annotations_removed: int = 0
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
@@ -513,18 +547,7 @@ def new_signal_header(h: EDFHeader) -> bytes:
 
 
 def _annotation_patches(h: EDFHeader) -> list[tuple[int, bytes]]:
-    """Read-only pass: every (offset, new bytes) needed to remove all annotation
-    text. Raises before anything is written if a record is malformed."""
-    patches = []
-    with open(h.path, "rb") as f:
-        for off, length, first, cut in _annotation_spans(h):
-            f.seek(off)
-            old = f.read(length)
-            new = _scrub_annotation_block(old, keep_timekeeping=first,
-                                          strict=h.is_edfplus and not cut)
-            if new != old:
-                patches.append((off, new))
-    return patches
+    return _annotation_pass(h, scrub=True)[1] if h.annotation_signals else []
 
 
 def stamp_file_times(path: Path, when: float | None = None) -> None:
@@ -576,8 +599,13 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
     # lack the 'EDF+C' marker (some exporters forget it).
     block = new_header_block(h, item.new_start, opts)
     sig_block = new_signal_header(h)
-    res.annotations_found = count_annotations(h)
-    patches = _annotation_patches(h) if opts.remove_annotations else []
+    # Keeping annotations (the default) needs no pass over the data at all: only
+    # the header is written, like the original app. Removing them has to touch
+    # every record, in one sequential pass.
+    res.annotation_channel = bool(h.annotation_signals)
+    patches: list[tuple[int, bytes]] = []
+    if opts.remove_annotations and h.annotation_signals:
+        res.annotations_found, patches = _annotation_pass(h, scrub=True)
 
     dst = output_path_for(item.path, opts)
     work = dst.with_name(dst.name + ".part") if opts.make_copy else dst
@@ -587,11 +615,8 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
             shutil.copyfile(item.path, work)   # copyfile: don't carry timestamps over
         with open(work, "r+b") as f:
             written = True
-            f.seek(0)
-            f.write(block)
-            if sig_block != h.signal_raw:
-                f.seek(h.signal_reserved_offset)
-                f.write(sig_block[h.signal_reserved_offset - FIXED_HEADER:])
+            f.seek(0)   # whole header in one write (one request on a network drive)
+            f.write(block + sig_block if sig_block != h.signal_raw else block)
             for off, data in patches:
                 f.seek(off)
                 f.write(data)

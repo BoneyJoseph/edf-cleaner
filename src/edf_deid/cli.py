@@ -103,9 +103,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL  {f.source.name}: {f.error} ({state})")
         else:
             note = ""
-            if f.annotations_found and not f.annotations_removed:
-                note = (f"  ({f.annotations_found} annotation(s) kept - review for "
-                        "names or dates)")
+            if f.annotation_channel and not opts.remove_annotations:
+                note = "  (annotations kept - review them for names or dates)"
+            elif f.annotations_removed:
+                note = f"  ({f.annotations_removed} annotation(s) removed)"
             print(f"DONE  {f.output.name}{note}")
     print(f"{len(res.ok)} done, {len(res.failed)} failed.")
     return 0 if not res.failed else 3

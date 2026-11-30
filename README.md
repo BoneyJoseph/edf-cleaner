@@ -15,7 +15,7 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 | Recording field (start date, hospital code, technician, equipment) | Cleared. EDF+ files get `Startdate <new date> X X X`, as the standard requires. |
 | Start date | Set to **2000-01-01** (default) or the date you pick, for every file. |
 | Start time | **Kept as is.** |
-| EDF+ annotations | **Kept as is** (the app reports how many there are; hand-typed text can contain names or dates). Optional: **Remove all annotations**. Record timing stamps are kept, so the file stays valid. Any channel named `EDF Annotations` is handled, even in files whose exporter forgot the `EDF+C` marker, and also in a last record cut short by truncation. |
+| EDF+ annotations | **Kept as is** (the app tells you which files have annotation channels; hand-typed text can contain names or dates). Optional: **Remove all annotations**. Record timing stamps are kept, so the file stays valid. Any channel named `EDF Annotations` is handled, even in files whose exporter forgot the `EDF+C` marker, and also in a last record cut short by truncation. |
 | Reserved fields (header and per channel) | Cleared, because some systems store vendor text there. EDF+ files keep their `EDF+C` / `EDF+D` marker exactly, so continuous vs interrupted timing is preserved. |
 | Channel names, units, ranges, filters, signal data | **Never changed.** Checked byte for byte after every file. |
 | Windows file dates | Created / modified / accessed are set to the moment the file was de-identified, so they no longer hint at the recording date. |
@@ -39,6 +39,14 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 By default the originals are **overwritten**, after a confirmation prompt. Tick
 **Create a de-identified copy in the same folder** to keep them; you then get
 `name_deid.edf` next to each file (the original keeps its own dates).
+
+### Speed
+
+With annotations kept (the default) and overwrite mode, only the header is written:
+about 5 disk requests per file, however long the recording (like the original app).
+**Remove all annotations** has to read every data record once, in large sequential
+chunks. **Create a copy** has to copy the whole file first, so it takes as long as
+copying the file in Explorer.
 
 ### Safety checks (new in v2)
 

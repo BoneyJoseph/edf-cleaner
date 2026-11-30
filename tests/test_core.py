@@ -192,12 +192,47 @@ def test_fixed_mode_repairs_unreadable_date(edf_factory, tmp_path):
 ANNS = [(1, "Pt John Doe awake"), (3.5, "Seizure"), (4, "Called Dr Smith")]
 
 
-def test_annotations_counted_but_kept_by_default(edf_factory, tmp_path):
+def test_annotations_kept_by_default_without_reading_data(edf_factory, tmp_path, monkeypatch):
+    """Keeping annotations must not read the data records (speed: header only)."""
     p = edf_factory(edfplus=True, annotations=ANNS)
+    monkeypatch.setattr(core, "_annotation_pass",
+                        lambda *a, **k: pytest.fail("data records were read"))
     res = run_batch(tmp_path, Options())
-    assert res.ok[0].annotations_found == 3
+    assert res.ok[0].annotation_channel is True
     assert res.ok[0].annotations_removed == 0
     assert b"John Doe" in p.read_bytes()
+
+
+def test_header_only_io_when_keeping_annotations(edf_factory, tmp_path, monkeypatch):
+    """The default path touches only the header: a few requests, whatever the length."""
+    import builtins
+    p = edf_factory(edfplus=True, n_records=400, annotations=ANNS)
+    ops = {"n": 0}
+    real_open = builtins.open
+
+    class Counting:
+        def __init__(self, f): self._f = f
+        def __enter__(self): return self
+        def __exit__(self, *a): self._f.close()
+        def __getattr__(self, n): return getattr(self._f, n)
+        def read(self, *a): ops["n"] += 1; return self._f.read(*a)
+        def write(self, *a): ops["n"] += 1; return self._f.write(*a)
+
+    monkeypatch.setattr(core, "open", lambda *a, **k: Counting(real_open(*a, **k)),
+                        raising=False)
+    run_batch(tmp_path, Options(subject_id="S1"))
+    assert ops["n"] <= 8, ops          # plan read + 1 write + read-back (not 400+)
+
+
+def test_chunked_pass_matches_record_by_record(edf_factory, tmp_path, monkeypatch):
+    """Small chunks force many groups; results must equal one big chunk."""
+    p = edf_factory(edfplus=True, n_records=40,
+                    annotations=[(i + 0.5, f"Name{i}") for i in range(0, 40, 3)])
+    h = read_header(p)
+    big = core._annotation_pass(h, scrub=True)
+    monkeypatch.setattr(core, "CHUNK_BYTES", h.record_size * 3 + 7)
+    small = core._annotation_pass(h, scrub=True)
+    assert big == small and big[0] == len(range(0, 40, 3))
 
 
 def test_annotations_removed_timekeeping_kept(edf_factory, tmp_path):
