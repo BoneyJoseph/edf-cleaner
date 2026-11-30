@@ -36,6 +36,30 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 * Look and banner match BNEL Dicom Cleaner: light theme, sage accent, and the
   "Research use only · Not a certified de-identification tool" banner.
 
+### Annotations editor
+
+**Annotations…** opens one recording's EDF+ annotations in a table (clock time, time from
+start, duration, text):
+
+* **Sort** by any column, **filter** by text, and **select** several rows (Ctrl/Shift, or
+  **Select all shown** after filtering, e.g. all "Spike detected" auto-detections), then
+  **Delete**.
+* **Add… / Edit…**: text, onset and offset as clock time with a day picker (recordings
+  can span midnight), or a duration in seconds; offset and duration update each other.
+  Use it for seizure onset, offset and duration, or to remove identifiers from a text.
+* Nothing is written until **Save**; **Revert** discards unsaved changes. **Export CSV…**
+  saves the list (e.g. as a record of what was changed).
+* **Saving** normally changes only the annotation bytes, in place, and leaves signal
+  data untouched. If no record has room for a new or longer annotation, or the file has
+  no annotation channel (plain EDF, which then becomes EDF+), the whole file is rewritten
+  into a new file, checked (annotations re-read, every signal byte compared), and only
+  then replaces the original.
+* Annotation data that can't be read is **removed on saving** (the editor says how many
+  records are affected); readable annotations, record time stamps and EEG data are kept.
+  Damaged time stamps in continuous recordings are rebuilt; interrupted (EDF+D)
+  recordings with damaged time stamps are refused.
+* Cleaning is disabled while the editor is open, so a file is never changed by both.
+
 By default the originals are **overwritten**, after a confirmation prompt. Tick
 **Create a de-identified copy in the same folder** to keep them; you then get
 `name_deid.edf` next to each file (the original keeps its own dates).

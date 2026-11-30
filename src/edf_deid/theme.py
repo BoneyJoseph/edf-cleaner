@@ -148,6 +148,27 @@ class Theme:
         s.configure("TEntry", padding=(u(8), u(5)), foreground=INK, fieldbackground=SURFACE,
                     background=SURFACE)
 
+        # combobox (read-only dropdown), same field as the entries
+        s.layout("TCombobox", [("Bnel.Entry.field", {"sticky": "nsew", "children": [
+            ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
+            ("Combobox.padding", {"sticky": "nsew", "children": [
+                ("Combobox.textarea", {"sticky": "nsew"})]})]})])
+        s.configure("TCombobox", padding=(u(8), u(5), u(4), u(5)), foreground=INK,
+                    background=SURFACE, fieldbackground=SURFACE, arrowcolor=MUTED,
+                    arrowsize=u(12), selectbackground=SURFACE, selectforeground=INK,
+                    bordercolor=SURFACE, lightcolor=SURFACE, darkcolor=SURFACE)
+        s.map("TCombobox", fieldbackground=[("readonly", SURFACE)],
+              selectbackground=[("readonly", SURFACE)], selectforeground=[("readonly", INK)],
+              background=[("readonly", SURFACE), ("active", "#F1F2F0")],
+              bordercolor=[("readonly", SURFACE)], lightcolor=[("readonly", SURFACE)],
+              darkcolor=[("readonly", SURFACE)])
+        self.root.option_add("*TCombobox*Listbox.background", SURFACE)
+        self.root.option_add("*TCombobox*Listbox.foreground", INK)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", SELECTION)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", INK)
+        self.root.option_add("*TCombobox*Listbox.font", "BnelBody")
+        self.root.option_add("*TCombobox*Listbox.borderWidth", 0)
+
         # checkbox
         s.element_create("Bnel.Check.indicator", "image", img("check"),
                          ("disabled selected", img("check-on-disabled")),
@@ -161,6 +182,20 @@ class Theme:
         s.configure("TCheckbutton", background=SURFACE, foreground=INK,
                     padding=(0, u(2), u(4), u(2)), space=u(7))
         s.map("TCheckbutton", background=[("active", SURFACE)])
+
+        # table (Treeview) and scrollbar, as the Dicom Cleaner's metadata tables
+        s.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=INK,
+                    rowheight=u(28), borderwidth=0, font="BnelBody")
+        s.map("Treeview", background=[("selected", SELECTION)],
+              foreground=[("selected", INK)])
+        s.layout("Treeview", [("Treeview.treearea", {"sticky": "nsew"})])
+        s.configure("Treeview.Heading", background="#F7F7F6", foreground=INK,
+                    font="BnelLabel", relief="flat", borderwidth=0, padding=(u(8), u(6)))
+        s.map("Treeview.Heading", background=[("active", "#F1F2F0")])
+        s.configure("Vertical.TScrollbar", troughcolor=SURFACE, background="#D6D9D4",
+                    bordercolor=SURFACE, lightcolor="#D6D9D4", darkcolor="#D6D9D4",
+                    arrowcolor=MUTED, gripcount=0, arrowsize=u(12))
+        s.map("Vertical.TScrollbar", background=[("active", "#C2C6C0")])
 
         # thin progress bar
         s.element_create("Bnel.Progress.trough", "image", img("trough"), border=u(2),

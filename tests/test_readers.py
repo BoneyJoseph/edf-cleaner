@@ -73,3 +73,32 @@ def test_mne_reads_result(tmp_path):
     assert raw.info["meas_date"].date() == date(2001, 1, 1)
     assert raw.info["subject_info"].get("his_id") == "SUBJ01"
     assert len(raw.annotations) == 2      # kept: option was off
+
+
+def test_annotation_editing_on_pyedflib_file(tmp_path):
+    """Delete an auto-detection and add a seizure in a file written by pyedflib;
+    both pyedflib and MNE must read the result, with signals unchanged."""
+    from decimal import Decimal
+    from edf_deid.annotations import Annotation, AnnotationDoc
+    mne = pytest.importorskip("mne")
+    p = tmp_path / "rec.edf"
+    data = write_with_pyedflib(p, plus=True)       # has "Jane says hello" at 2 s, N2 at 5 s
+    doc = AnnotationDoc.load(p)
+    assert sorted(a.text for a in doc.annotations) == ["Jane says hello", "Sleep stage N2"]
+    work = [a for a in doc.annotations if a.text != "Jane says hello"]
+    work.append(Annotation(Decimal("3.25"), Decimal("4.5"), "Seizure onset"))
+    doc.save(work)
+
+    r = pyedflib.EdfReader(str(p))
+    try:
+        onsets, durs, descs = r.readAnnotations()
+        got = sorted((round(o, 3), round(d, 3), t) for o, d, t in zip(onsets, durs, descs))
+        assert got == [(3.25, 4.5, "Seizure onset"), (5.0, 1.0, "Sleep stage N2")]
+        for i in range(3):
+            np.testing.assert_allclose(r.readSignal(i), data[i], atol=0.05)
+    finally:
+        r.close()
+    raw = mne.io.read_raw_edf(p, preload=False, verbose="error")
+    got = sorted((round(a["onset"], 3), round(a["duration"], 3), a["description"])
+                 for a in raw.annotations)
+    assert (3.25, 4.5, "Seizure onset") in got and len(got) == 2

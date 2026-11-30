@@ -15,6 +15,12 @@ def app(monkeypatch):
         root = tk.Tk()
     except tk.TclError:
         pytest.skip("no display")
+    # never block on a real dialog: confirm by default (tests can override)
+    from tkinter import messagebox
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesnocancel", lambda *a, **k: False)
+    for name in ("showinfo", "showwarning", "showerror"):
+        monkeypatch.setattr(messagebox, name, lambda *a, **k: "ok")
     from edf_deid import gui
     a = gui.App(root)
     yield a
@@ -127,3 +133,104 @@ def test_failure_after_writing_is_flagged_in_summary(app, tmp_path, monkeypatch)
     app._start()
     assert pump(app, lambda: app.worker is None and shown and "Open the folder" in shown[-1])
     assert "may be partly changed" in shown[-1] and "left unchanged" not in shown[-1]
+
+
+# --- annotation editor ---------------------------------------------------------
+
+def open_editor(app, path):
+    app.open_editor(path)
+    ed = app.editor
+    pump(app, lambda: ed.winfo_ismapped(), timeout=5)
+    return ed
+
+
+def save_and_wait(app, ed, monkeypatch):
+    from tkinter import messagebox
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
+    ed._save()
+    assert pump(app, lambda: not ed.saving, timeout=15)
+
+
+def test_editor_bulk_delete_and_save(app, tmp_path, monkeypatch):
+    from conftest import make_edf
+    from edf_deid.annotations import AnnotationDoc
+    p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=20,
+                 annotations=[(i + 0.5, "Spike detected") for i in range(10)] +
+                             [(12.25, "Seizure onset")])
+    ed = open_editor(app, p)
+    assert app.b_run.instate(["disabled"])        # no cleaning while the editor is open
+    ed.v_filter.set("spike")
+    ed.update()
+    ed._select_all()
+    assert len(ed.tree.selection()) == 10
+    ed._delete()                                   # asks to confirm a bulk delete
+    assert [a.text for a in ed.work] == ["Seizure onset"]
+    save_and_wait(app, ed, monkeypatch)
+    assert [a.text for a in AnnotationDoc.load(p).annotations] == ["Seizure onset"]
+    assert str(ed.l_status.cget("text")).startswith("Saved")
+
+
+def test_editor_add_seizure_with_offset(app, tmp_path, monkeypatch):
+    from decimal import Decimal
+    from conftest import make_edf
+    from edf_deid.annot_gui import AnnotationDialog
+    from edf_deid.annotations import AnnotationDoc
+    p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=120,
+                 startdate="05.03.19", starttime="23.59.00")   # crosses midnight
+    ed = open_editor(app, p)
+    dlg = AnnotationDialog(ed, ed.theme, ed.doc, None, "Add annotation")
+    dlg.v_text.set("Seizure")
+    dlg.v_on_day.set(dlg._days()[1])               # Day 2
+    dlg.v_on_time.set("00:00:10.5")                # 70.5 s after the start
+    dlg.v_off_day.set(dlg._days()[1])
+    dlg.v_off_time.set("00:00:40")
+    assert dlg.v_dur.get() == "29.5"               # offset -> duration
+    dlg._ok()
+    assert dlg.result.onset == Decimal("70.5") and dlg.result.duration == Decimal("29.5")
+    ed.work.append(dlg.result)
+    ed._mark()
+    save_and_wait(app, ed, monkeypatch)
+    got = [(float(a.onset), float(a.duration), a.text) for a in AnnotationDoc.load(p).annotations]
+    assert got == [(70.5, 29.5, "Seizure")]
+
+
+def test_editor_rejects_offset_before_onset(app, tmp_path):
+    from conftest import make_edf
+    from edf_deid.annot_gui import AnnotationDialog
+    p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=60)
+    ed = open_editor(app, p)
+    dlg = AnnotationDialog(ed, ed.theme, ed.doc, None, "Add annotation")
+    dlg.v_text.set("Seizure")
+    dlg.v_on_time.set("22:15:50")
+    dlg.v_dur.set("-5")
+    dlg._ok()
+    assert dlg.result is None and "before the onset" in str(dlg.l_err.cget("text"))
+    dlg.destroy()
+
+
+def test_editor_unreadable_data_message_and_cleanup(app, tmp_path, monkeypatch):
+    from conftest import make_edf
+    from edf_deid import core
+    from edf_deid.annotations import AnnotationDoc
+    p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(1, "Seizure")])
+    h = core.read_header(p)
+    data = bytearray(p.read_bytes())
+    off = h.header_bytes + 3 * h.record_size + 2 * 2 * 128
+    data[off + 5: off + 30] = b"+3x\x14" + b"\xff" * 21
+    p.write_bytes(bytes(data))
+    ed = open_editor(app, p)
+    assert "Unreadable annotation data in 1 record" in str(ed.l_note.cget("text"))
+    assert ed.b_save.instate(["!disabled"])        # can save without other changes
+    save_and_wait(app, ed, monkeypatch)
+    assert AnnotationDoc.load(p).unreadable_records == 0
+    assert str(ed.l_note.cget("text")) == ""
+
+
+def test_closing_editor_allows_cleaning_again(app, tmp_path):
+    from conftest import make_edf
+    p = make_edf(tmp_path / "a.edf", edfplus=True)
+    select(app, tmp_path)
+    ed = open_editor(app, p)
+    assert app.b_run.instate(["disabled"])
+    ed._close()
+    assert pump(app, lambda: app.b_run.instate(["!disabled"]))

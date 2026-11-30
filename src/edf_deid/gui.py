@@ -90,6 +90,7 @@ class App(ttk.Frame):
         self._scan_running = False
         self._polling = False
         self.last_output_dir: Path | None = None
+        self.editor = None          # open annotation editor, if any
 
         self.v_folder = tk.StringVar()
         self.v_subject = tk.StringVar()
@@ -109,8 +110,18 @@ class App(ttk.Frame):
         self.v_copy.trace_add("write", lambda *_: self._schedule_scan())
         self.v_subject.trace_add("write", lambda *_: self._check_subject())
         self._enable_drop()
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self._refresh()
         self._start_scan()          # shows the drop hint straight away
+
+    def _on_destroy(self, event) -> None:
+        """Cancel pending timers when the window closes (no stray callbacks)."""
+        if event.widget is self and self._scan_job:
+            try:
+                self.after_cancel(self._scan_job)
+            except tk.TclError:
+                pass
+            self._scan_job = None
 
     # ======================================================================
     # layout
@@ -220,7 +231,7 @@ class App(ttk.Frame):
         # --- command row ---
         cmd = ttk.Frame(self)
         cmd.grid(row=3, column=0, sticky="ew", pady=(u(12), 0))
-        cmd.columnconfigure(3, weight=1)
+        cmd.columnconfigure(4, weight=1)
         def icon(kind, normal=""):   # grey icon when the button is disabled
             return (t.icon(kind, normal), "disabled", t.icon(kind, "muted"))
 
@@ -230,11 +241,16 @@ class App(ttk.Frame):
                                   compound="left", command=self._browse_files)
         self.b_open = ttk.Button(cmd, text="Open folder", image=icon("open"),
                                  compound="left", command=self._open_folder)
-        for i, b in enumerate((self.b_folder, self.b_files, self.b_open)):
+        self.b_annot = ttk.Button(cmd, text="Annotations…", image=icon("notes"),
+                                  compound="left", command=self._open_annotations)
+        for i, b in enumerate((self.b_folder, self.b_files, self.b_open, self.b_annot)):
             b.grid(row=0, column=i, padx=(0, u(8)))
+        Tooltip(self.b_annot, "View, add, edit and delete the annotations of one recording")
         self.b_run = ttk.Button(cmd, text="Clean", image=icon("clean", "white"),
                                 compound="left", style="Accent.TButton", command=self._start)
         self.b_run.grid(row=0, column=5, sticky="e")
+        Tooltip(self.b_run, lambda: "Close the annotation window to clean files."
+                if self.editor is not None and self.editor.winfo_exists() else "")
         # while running, Clean is replaced by Cancel (same place, same width)
         # with a spinner just to its left
         self.spinner = Spinner(cmd, size=u(18))
@@ -255,7 +271,7 @@ class App(ttk.Frame):
 
         self._inputs = [self.e_folder, self.k_recursive, self.e_subject, self.date,
                         self.k_copy, self.k_sex, self.k_age, self.k_annot,
-                        self.b_folder, self.b_files, self.b_open]
+                        self.b_folder, self.b_files, self.b_open, self.b_annot]
 
     # ======================================================================
     # selection: folder, individual files, drag and drop
@@ -344,6 +360,11 @@ class App(ttk.Frame):
 
     def _start_scan(self) -> None:
         self._scan_job = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
         self.scan_token += 1
         token = self.scan_token
         self.summary = None
@@ -437,6 +458,11 @@ class App(ttk.Frame):
         return bool(s and s.valid and not s.annotated)
 
     def _refresh(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return                        # window already closed
         busy = self.worker is not None
         for w in self._inputs:
             w.state(["disabled"] if busy else ["!disabled"])
@@ -451,7 +477,11 @@ class App(ttk.Frame):
             if not self._output_dir():
                 self.b_open.state(["disabled"])
         n = self.summary.valid if self.summary else 0
-        if busy:
+        editing = self.editor is not None and self.editor.winfo_exists()
+        if busy or editing:   # never clean a file while its annotations are open
+            if not busy and n:
+                self.b_run.configure(text=f"Clean {_plural(n, 'file')}"
+                                     + (" as copies" if self.v_copy.get() else ""))
             self.b_run.state(["disabled"])
         elif n:
             self.b_run.configure(text=f"Clean {_plural(n, 'file')}"
@@ -466,6 +496,40 @@ class App(ttk.Frame):
             return self.sel_files[0].parent
         p = Path(self.v_folder.get().strip()) if self.v_folder.get().strip() else None
         return p if p and p.is_dir() else None
+
+    def _open_annotations(self) -> None:
+        if self.worker is not None:
+            return
+        if self.editor is not None and self.editor.winfo_exists():
+            self.editor.lift()
+            self.editor.focus_set()
+            return
+        start = self._output_dir()
+        name = filedialog.askopenfilename(
+            parent=self.root, title="Recording to annotate",
+            initialdir=str(start) if start else None,
+            filetypes=[("EDF files", "*.edf *.EDF"), ("All files", "*.*")])
+        if name:
+            self.open_editor(Path(name))
+
+    def open_editor(self, path: Path) -> None:
+        from .annot_gui import AnnotationEditor
+        from .annotations import AnnotationDoc
+        try:
+            doc = AnnotationDoc.load(path)
+        except (ValueError, OSError) as e:
+            messagebox.showerror(APP_NAME, f"Can't open the annotations of {path.name}:"
+                                 f"\n\n{e}", parent=self.root)
+            return
+        self.editor = AnnotationEditor(self.root, self.theme, doc, on_saved=self._schedule_scan)
+        def editor_closed(e):
+            if e.widget is self.editor:
+                try:
+                    self.after(50, self._refresh)
+                except tk.TclError:
+                    pass                  # main window is closing too
+        self.editor.bind("<Destroy>", editor_closed, add="+")
+        self._refresh()
 
     def _open_folder(self) -> None:
         d = self._output_dir()

@@ -119,6 +119,18 @@ def icon(kind: str, color: str, scale: float) -> Image.Image:
         P(8, 1.5, 15, 14, 1, 14, 8, 1.5); P(8, 6, 8, 9.5)
         r = 0.85 * u
         d.ellipse([8 * u - r, 11.9 * u - r, 8 * u + r, 11.9 * u + r], fill=col)
+    elif kind == "notes":       # annotations
+        RR(2.5, 1.5, 11, 13, 1.5); P(5, 5, 11, 5); P(5, 8, 11, 8); P(5, 11, 9, 11)
+    elif kind == "plus":
+        P(8, 3, 8, 13); P(3, 8, 13, 8)
+    elif kind == "edit":        # pencil
+        P(2.5, 13.5, 3.2, 10.6, 10.8, 3, 13, 5.2, 5.4, 12.8, 2.5, 13.5); P(9.4, 4.4, 11.6, 6.6)
+    elif kind == "remove":      # circle with a minus (as 'Remove selected' in Dicom Cleaner)
+        d.ellipse([1.5 * u, 1.5 * u, 14.5 * u, 14.5 * u], outline=col, width=w); P(5, 8, 11, 8)
+    elif kind == "export":      # tray with an arrow up
+        P(2, 10, 2, 14, 14, 14, 14, 10); P(8, 2, 8, 10.5); P(4.8, 5.2, 8, 2, 11.2, 5.2)
+    elif kind == "select":      # checked box
+        RR(2, 2, 12, 12, 2); P(5, 8, 7.2, 10.2, 11, 5.8)
     elif kind == "stop":
         d.ellipse([1.5 * u, 1.5 * u, 14.5 * u, 14.5 * u], outline=col, width=w); P(5.5, 5.5, 10.5, 10.5); P(10.5, 5.5, 5.5, 10.5)
     return im.resize((size, size), Image.Resampling.LANCZOS)
@@ -155,7 +167,8 @@ def main() -> None:
             "check-disabled": checkbox(s, PALE, "#C2C5C0"),
             "check-on-disabled": checkbox(s, "#C8CCC7", "#C8CCC7", "#FFFFFF"),
         }
-        for kind in ("folder", "add", "clean", "open", "calendar", "alert", "stop"):
+        for kind in ("folder", "add", "clean", "open", "calendar", "alert", "stop",
+                     "notes", "plus", "edit", "remove", "export", "select"):
             imgs[f"icon-{kind}"] = icon(kind, INK, s)
             imgs[f"icon-{kind}-muted"] = icon(kind, MUTED_ICON, s)
         imgs["icon-clean-white"] = icon("clean", "#FFFFFF", s)
