@@ -551,7 +551,10 @@ class AnnotationEditor(tk.Toplevel):
         self.spinner.stop()
         self.spinner.grid_remove()
         if kind == "ok":
-            self._reload()
+            # the document was updated in memory by the save: no need to re-read the file
+            self.work = list(self.doc.annotations)
+            self.dirty = bool(self.doc.unreadable_records)
+            self._refresh()
             self.l_status.configure(text="Saved" + (" (file rewritten)" if value == "rewrite" else ""))
             if self.on_saved:
                 self.on_saved()

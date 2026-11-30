@@ -69,7 +69,10 @@ By default the originals are **overwritten**, after a confirmation prompt. Tick
 With annotations kept (the default) and overwrite mode, only the header is written:
 about 5 disk requests per file, however long the recording (like the original app).
 **Remove all annotations** has to read every data record once, in large sequential
-chunks. **Create a copy** has to copy the whole file first, so it takes as long as
+chunks (EDF+ keeps annotations inside every record, with no index). The annotations
+editor reads the file once when it opens; saving writes only the changed annotation
+bytes and verifies them by reading back just those bytes, so a save is near-instant
+even for long recordings. **Create a copy** has to copy the whole file first, so it takes as long as
 copying the file in Explorer.
 
 ### Safety checks (new in v2)

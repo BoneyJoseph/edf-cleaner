@@ -223,3 +223,33 @@ def test_damaged_time_stamp_in_interrupted_file_is_refused(edf_factory):
     p.write_bytes(bytes(data))
     with pytest.raises(EDFFormatError, match="interrupted"):
         AnnotationDoc.load(p)
+
+
+def test_in_place_save_reads_no_full_pass_and_updates_in_memory(edf_factory, monkeypatch):
+    p = edf_factory(edfplus=True, n_records=60, annotations=ANNS)
+    doc = AnnotationDoc.load(p)
+    work = [a for a in doc.annotations if a.text != "Seizure"]
+    work.append(Annotation(D("30"), D("12"), "Seizure"))
+    monkeypatch.setattr(AnnotationDoc, "load",
+                        classmethod(lambda cls, path: pytest.fail("whole file re-read")))
+    assert doc.save(work) == "in-place"
+    monkeypatch.undo()
+    fresh = AnnotationDoc.load(p)                      # what is really on disk
+    assert texts(doc) == texts(fresh)                  # memory == disk
+    assert [b.raw for b in doc.blocks] == [b.raw for b in fresh.blocks]
+    # a second save from the same document still works (keys refer to new state)
+    work2 = [a for a in doc.annotations if a.text != "Seizure"]
+    assert doc.save(work2) == "in-place"
+    assert texts(AnnotationDoc.load(p)) == texts(doc)
+
+
+def test_rewrite_updates_document_in_memory(edf_factory):
+    p = edf_factory(edfplus=True, ann_spr=6, n_records=60, annotations=[])
+    doc = AnnotationDoc.load(p)
+    long = Annotation(D("2"), D("30"), "Seizure: clinical onset, head turn to the right")
+    assert doc.save([long]) == "rewrite"
+    assert doc.path == p and doc.header.path == p and doc.in_place_ok
+    assert texts(doc) == texts(AnnotationDoc.load(p))
+    # and the next edit is in place now that there is room
+    assert doc.save(doc.annotations + [Annotation(D("40"), None, "Offset")]) == "in-place"
+    assert len(AnnotationDoc.load(p).annotations) == 2

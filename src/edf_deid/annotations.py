@@ -209,6 +209,14 @@ class AnnotationDoc:
                     blocks[idx] = Block(rec, ch, off, length, raw, [])
                 i = j
         doc.blocks = blocks
+        doc._parse_blocks()
+        return doc
+
+    def _parse_blocks(self) -> None:
+        """Build time stamps and the annotation list from the blocks' raw bytes
+        (in memory: used after loading and after an in-place save)."""
+        doc, h, blocks = self, self.header, self.blocks
+        doc.annotations = []
         starts: dict[int, Decimal] = {}
         missing: list[Block] = []
         for b in blocks:
@@ -252,7 +260,6 @@ class AnnotationDoc:
                         continue                       # the empty time-keeping entry
                     doc.annotations.append(Annotation(
                         onset, dur, txt.decode("utf-8", "replace"), (bi, ti, xi)))
-        return doc
 
     # ---- info for the UI
     @property
@@ -336,16 +343,28 @@ class AnnotationDoc:
         mode, changed = self.plan(working)
         expected = Counter(a.signature() for a in working)
         if mode == "in-place":
-            if changed:
+            writes = [(b.offset, b.to_bytes()) for b in changed]
+            if writes:
                 with open(self.path, "r+b") as f:
-                    for b in changed:
-                        f.seek(b.offset)
-                        f.write(b.to_bytes())
+                    for off, data in writes:
+                        f.seek(off)
+                        f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-            check = AnnotationDoc.load(self.path)
-            if Counter(a.signature() for a in check.annotations) != expected \
-                    or check.unreadable_records:
+                # verify: read back exactly what was written (not the whole file)
+                with open(self.path, "rb") as f:
+                    for off, data in writes:
+                        f.seek(off)
+                        if f.read(len(data)) != data:
+                            raise AnnotationError("verification failed after saving: the "
+                                                  "bytes read back differ from what was written")
+            # update the document in memory instead of re-reading the file
+            index = {b.offset: i for i, b in enumerate(self.blocks)}
+            for off, data in writes:
+                self.blocks[index[off]].raw = data
+            self._parse_blocks()
+            if Counter(a.signature() for a in self.annotations) != expected \
+                    or self.unreadable_records:
                 raise AnnotationError("verification failed after saving: the annotations "
                                       "read back differ from what was saved")
             return mode
@@ -467,5 +486,10 @@ class AnnotationDoc:
             if tmp.exists():
                 tmp.unlink()
             raise
+        # the verification load *is* the new state: reuse it instead of reading again
+        original = self.path
+        check.header.path = original
+        self.__dict__.update(check.__dict__)
+        self.path = original
         if progress:
             progress(n_rec, n_rec)
