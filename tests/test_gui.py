@@ -258,16 +258,21 @@ def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
     from conftest import make_edf
     from edf_deid import annotations
     p = make_edf(tmp_path / "a.edf", edfplus=True)
+    import threading
     orig = annotations.AnnotationDoc.load.__func__
+    gate = threading.Event()                           # hold the read until checked
     def slow(cls, path):
-        time.sleep(0.6)
+        gate.wait(10)
         return orig(cls, path)
     monkeypatch.setattr(annotations.AnnotationDoc, "load", classmethod(slow))
     app.open_editor(p)
-    app.root.update()
-    assert app.editor is None                          # window not blocked: still reading
-    assert str(app.l_status.cget("text")).startswith("Opening")
-    assert app.spinner.winfo_manager() == "grid" and app.b_run.instate(["disabled"])
+    try:
+        app.root.update()
+        assert app.editor is None                      # window not blocked: still reading
+        assert str(app.l_status.cget("text")).startswith("Opening")
+        assert app.spinner.winfo_manager() == "grid" and app.b_run.instate(["disabled"])
+    finally:
+        gate.set()
     assert pump(app, lambda: app.editor is not None, timeout=10)
     assert app.spinner.winfo_manager() == "" and app.l_status.cget("text") == "Ready"
 
