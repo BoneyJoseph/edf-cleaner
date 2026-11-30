@@ -30,7 +30,10 @@ class Theme:
         self.factor = max(1.0, root.winfo_fpixels("1i") / 96.0)
         nearest = min(SCALES, key=lambda s: abs(s - self.factor))
         self.dir = THEME_DIR / SCALES[nearest]
-        self._images: dict[str, tk.PhotoImage] = {}
+        # images live as long as the window: the theme's elements refer to them
+        if not hasattr(root, "_bnel_images"):
+            root._bnel_images = {}
+        self._images: dict[str, tk.PhotoImage] = root._bnel_images
         self._install()
 
     # --- helpers ---------------------------------------------------------------
@@ -75,8 +78,11 @@ class Theme:
     def _install(self) -> None:
         self._fonts()
         s = ttk.Style(self.root)
-        if "bnel" not in s.theme_names():
-            s.theme_create("bnel", parent="clam")
+        if "bnel" in s.theme_names():     # already set up on this window
+            s.theme_use("bnel")
+            self.root.configure(background=PALE)
+            return
+        s.theme_create("bnel", parent="clam")
         s.theme_use("bnel")
         self.root.configure(background=PALE)
         img = self.image

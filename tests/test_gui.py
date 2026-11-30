@@ -9,25 +9,23 @@ import pytest
 tk = pytest.importorskip("tkinter")
 
 
-def _new_root():
-    """A fresh Tk root. Right after another test closed its window, Windows can
-    refuse the first attempt, so try twice. Only a missing display (Linux CI)
-    is a reason to skip; on Windows a failure is reported, never hidden."""
+@pytest.fixture(scope="module")
+def root():
+    """One Tk window for all window tests, as in the real app (one root per
+    process). Only a missing display (Linux CI) is a reason to skip."""
     import sys
-    for attempt in range(2):
-        try:
-            return tk.Tk()
-        except tk.TclError as e:
-            err = e
-            time.sleep(0.5)
-    if sys.platform == "win32":
-        raise err
-    pytest.skip(f"no display ({err})")
+    try:
+        r = tk.Tk()
+    except tk.TclError as e:
+        if sys.platform == "win32":
+            raise
+        pytest.skip(f"no display ({e})")
+    yield r
+    r.destroy()
 
 
 @pytest.fixture
-def app(monkeypatch):
-    root = _new_root()
+def app(root, monkeypatch):
     # never block on a real dialog: confirm by default (tests can override)
     from tkinter import messagebox
     monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
@@ -37,7 +35,13 @@ def app(monkeypatch):
     from edf_deid import gui
     a = gui.App(root)
     yield a
-    root.destroy()
+    if a.editor is not None and a.editor.winfo_exists():
+        a.editor.destroy()
+    for w in root.winfo_children():          # dialogs left open by a failed test
+        if isinstance(w, tk.Toplevel):
+            w.destroy()
+    a.destroy()
+    root.update()
 
 
 def pump(app, until, timeout=10.0):
