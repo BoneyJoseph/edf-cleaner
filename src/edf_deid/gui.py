@@ -53,7 +53,8 @@ def _set_icon(root: tk.Tk) -> None:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BNEL.EDFCleaner")
             root.iconbitmap(default=str(ASSETS / "app-icon.ico"))
         else:
-            imgs = [tk.PhotoImage(file=str(ASSETS / f"app-icon-{n}.png")) for n in (16, 32, 64)]
+            imgs = [tk.PhotoImage(master=root, file=str(ASSETS / f"app-icon-{n}.png"))
+                    for n in (16, 32, 64)]
             root.iconphoto(True, *imgs)
             root._icon_refs = imgs
     except Exception:
@@ -141,7 +142,8 @@ class App(ttk.Frame):
         head.grid(row=0, column=0, sticky="ew", pady=(0, u(10)))
         head.columnconfigure(1, weight=1)
         size = min((24, 32, 48, 64), key=lambda n: abs(n - 28 * t.factor))
-        self._title_icon = tk.PhotoImage(file=str(ASSETS / f"app-icon-{size}.png"))
+        self._title_icon = tk.PhotoImage(master=self.root,
+                                         file=str(ASSETS / f"app-icon-{size}.png"))
         title = ttk.Frame(head)
         title.grid(row=0, column=0, sticky="w")
         ttk.Label(title, image=self._title_icon).grid(row=0, column=0, padx=(0, u(10)))

@@ -39,8 +39,7 @@ class Theme:
 
     def image(self, name: str) -> tk.PhotoImage:
         if name not in self._images:
-            self._images[name] = tk.PhotoImage(master=self.root, file=str(self.dir / f"{name}.png"),
-                                               name=f"bnel_{name.replace('-', '_')}")
+            self._images[name] = tk.PhotoImage(master=self.root, file=str(self.dir / f"{name}.png"))
         return self._images[name]
 
     def icon(self, kind: str, variant: str = "") -> tk.PhotoImage:
