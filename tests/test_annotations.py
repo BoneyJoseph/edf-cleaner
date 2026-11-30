@@ -253,3 +253,68 @@ def test_rewrite_updates_document_in_memory(edf_factory):
     # and the next edit is in place now that there is room
     assert doc.save(doc.annotations + [Annotation(D("40"), None, "Offset")]) == "in-place"
     assert len(AnnotationDoc.load(p).annotations) == 2
+
+
+# --- second-audit fixes ----------------------------------------------------------
+
+def _put_block(p, rec, raw):
+    h = core.read_header(p)
+    data = bytearray(p.read_bytes())
+    off = h.header_bytes + rec * h.record_size + 2 * 2 * 128
+    data[off:off + 120] = raw.ljust(120, b"\x00")
+    p.write_bytes(bytes(data))
+
+
+def test_untouched_unusual_annotations_do_not_block_saving(edf_factory):
+    """Recording systems may store an annotation just past the end, or one with
+    empty text; deleting something else must still save."""
+    p = edf_factory(edfplus=True, n_records=10, annotations=[(5, "Spike")])
+    _put_block(p, 9, b"+9\x14\x14\x00+10.4\x14Recording end\x14\x00")
+    _put_block(p, 3, b"+3\x14\x14\x00+3.5\x14\x14\x00")
+    doc = AnnotationDoc.load(p)
+    assert doc.save([a for a in doc.annotations if a.text != "Spike"]) == "in-place"
+    after = texts(AnnotationDoc.load(p))
+    assert (10.4, None, "Recording end") in after and (3.5, None, "") in after
+    assert all(t != "Spike" for _, _, t in after)
+
+
+def test_editing_text_of_out_of_range_annotation_keeps_its_time(edf_factory):
+    p = edf_factory(edfplus=True, n_records=10)
+    _put_block(p, 9, b"+9\x14\x14\x00+10.4\x14Recording end Dr Smith\x14\x00")
+    doc = AnnotationDoc.load(p)
+    old = doc.annotations[0]
+    new = Annotation(old.onset, old.duration, "Recording end",
+                     orig_times=(old.onset, old.duration))
+    doc.save([new])                                   # times unchanged: allowed
+    assert texts(AnnotationDoc.load(p)) == [(10.4, None, "Recording end")]
+    moved = Annotation(D("12"), None, "x", orig_times=(old.onset, old.duration))
+    with pytest.raises(AnnotationError):              # a changed time is checked
+        AnnotationDoc.load(p).validate(moved)
+
+
+def test_rewrite_burst_does_not_bloat_the_file(edf_factory):
+    pyedflib = pytest.importorskip("pyedflib")
+    p = edf_factory(edfplus=True, n_records=3600, n_data=2, spr=128, ann_spr=6, annotations=[])
+    before, sig = p.stat().st_size, signal_bytes(p)
+    burst = [Annotation(D(100) + D(i) / 1000, None, "Spike detected") for i in range(400)]
+    doc = AnnotationDoc.load(p)
+    assert doc.save(burst) == "rewrite"
+    assert p.stat().st_size < before * 1.5            # was 20x before the fix
+    assert signal_bytes(p) == sig
+    assert len(AnnotationDoc.load(p).annotations) == 400
+    r = pyedflib.EdfReader(str(p))                    # spilled entries are read normally
+    try:
+        onsets = sorted(r.readAnnotations()[0])
+    finally:
+        r.close()
+    assert len(onsets) == 400 and abs(onsets[0] - 100) < 1e-6 and abs(onsets[-1] - 100.399) < 1e-6
+
+
+def test_rewrite_burst_read_by_mne(edf_factory):
+    mne = pytest.importorskip("mne")
+    p = edf_factory(edfplus=True, n_records=600, n_data=2, spr=128, ann_spr=6, annotations=[])
+    burst = [Annotation(D(50) + D(i) / 100, None, f"Spike {i}") for i in range(150)]
+    AnnotationDoc.load(p).save(burst)
+    raw = mne.io.read_raw_edf(p, preload=False, verbose="error")
+    assert len(raw.annotations) == 150
+    assert sorted(raw.annotations.onset)[0] == pytest.approx(50.0)

@@ -92,6 +92,7 @@ class App(ttk.Frame):
         self._polling = False
         self.last_output_dir: Path | None = None
         self.editor = None          # open annotation editor, if any
+        self._opening = False       # editor file being read in the background
 
         self.v_folder = tk.StringVar()
         self.v_subject = tk.StringVar()
@@ -478,8 +479,10 @@ class App(ttk.Frame):
                 self.k_recursive.state(["disabled"])
             if not self._output_dir():
                 self.b_open.state(["disabled"])
+            if self._opening:
+                self.b_annot.state(["disabled"])
         n = self.summary.valid if self.summary else 0
-        editing = self.editor is not None and self.editor.winfo_exists()
+        editing = (self.editor is not None and self.editor.winfo_exists()) or self._opening
         if busy or editing:   # never clean a file while its annotations are open
             if not busy and n:
                 self.b_run.configure(text=f"Clean {_plural(n, 'file')}"
@@ -515,14 +518,55 @@ class App(ttk.Frame):
             self.open_editor(Path(name))
 
     def open_editor(self, path: Path) -> None:
-        from .annot_gui import AnnotationEditor
+        """Read the file in the background (it can take a few seconds for a long
+        recording), with the spinner showing, then open the editor window."""
         from .annotations import AnnotationDoc
-        try:
-            doc = AnnotationDoc.load(path)
-        except (ValueError, OSError) as e:
-            messagebox.showerror(APP_NAME, f"Can't open the annotations of {path.name}:"
-                                 f"\n\n{e}", parent=self.root)
+        if self._opening:
             return
+        self._opening = True
+        self._busy_note(f"Opening {path.name}…")
+        result: queue.Queue = queue.Queue()
+
+        def work():
+            try:
+                result.put(("ok", AnnotationDoc.load(path)))
+            except (ValueError, OSError) as e:
+                result.put(("error", str(e)))
+            except Exception as e:  # never leave the window stuck
+                result.put(("error", f"{type(e).__name__}: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+        def wait():
+            try:
+                kind, value = result.get_nowait()
+            except queue.Empty:
+                self.after(50, wait)
+                return
+            self._opening = False
+            self._busy_note(None)
+            if kind == "error":
+                messagebox.showerror(APP_NAME, f"Can't open the annotations of {path.name}:"
+                                     f"\n\n{value}", parent=self.root)
+                self._refresh()
+                return
+            self._show_editor(value)
+        self.after(50, wait)
+        self._refresh()
+
+    def _busy_note(self, text: str | None) -> None:
+        """Spinner + status text while the app works outside a clean run."""
+        u = self.theme.u
+        if text:
+            self.spinner.grid(row=0, column=4, sticky="e", padx=(0, u(10)))
+            self.spinner.start()
+            self.l_status.configure(text=text)
+        else:
+            self.spinner.stop()
+            self.spinner.grid_remove()
+            self.l_status.configure(text="Ready")
+
+    def _show_editor(self, doc) -> None:
+        from .annot_gui import AnnotationEditor
         self.editor = AnnotationEditor(self.root, self.theme, doc, on_saved=self._schedule_scan)
         def editor_closed(e):
             if e.widget is self.editor:
@@ -639,7 +683,7 @@ class App(ttk.Frame):
             self._cmd.columnconfigure(5, minsize=self.b_run.winfo_width())
             self.b_run.grid_remove()
             self.b_cancel.grid(row=0, column=5, sticky="ew")
-            self.spinner.grid(row=0, column=4, padx=(0, u(10)))
+            self.spinner.grid(row=0, column=4, sticky="e", padx=(0, u(10)))
             self.spinner.start()
             self.l_status.configure(text=f"Cleaning 0 of {total:,}…")
             self.b_cancel.state(["!disabled"])
@@ -741,7 +785,25 @@ class App(ttk.Frame):
                                 "(or press Cancel), so no file is left half-written.",
                                 parent=self.root)
             return
+        ed = self.editor
+        if ed is not None and ed.winfo_exists():
+            if ed.saving:
+                messagebox.showinfo(APP_NAME, "Please wait until the annotations have been "
+                                    "saved.", parent=self.root)
+                return
+            ed._close()        # asks to save unsaved changes (Save / Don't save / Cancel)
+            self._close_after_editor()
+            return
         self.root.destroy()
+
+    def _close_after_editor(self) -> None:
+        """Close the app once the editor has closed (after saving, if chosen).
+        If the user cancelled, or the save failed, the app stays open."""
+        ed = self.editor
+        if ed is None or not ed.winfo_exists():
+            self.root.destroy()
+        elif ed.saving:
+            self.after(100, self._close_after_editor)
 
 
 def main() -> None:

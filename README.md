@@ -48,12 +48,23 @@ start, duration, text):
   can span midnight), or a duration in seconds; offset and duration update each other.
   Use it for seizure onset, offset and duration, or to remove identifiers from a text.
 * Nothing is written until **Save**; **Revert** discards unsaved changes. **Export CSV…**
-  saves the list (e.g. as a record of what was changed).
+  saves the list (e.g. as a record of what was changed); if the place can't be written
+  to, the editor says so.
 * **Saving** normally changes only the annotation bytes, in place, and leaves signal
   data untouched. If no record has room for a new or longer annotation, or the file has
   no annotation channel (plain EDF, which then becomes EDF+), the whole file is rewritten
   into a new file, checked (annotations re-read, every signal byte compared), and only
-  then replaces the original.
+  then replaces the original. A rewrite grows the annotation space only as much as
+  needed: a burst of entries that doesn't fit its own record spills into nearby records
+  (EDF+ allows annotations in any record), so the file stays close to its original size.
+* Existing annotations are saved as they are, even unusual ones (empty text, past the
+  end of the recording); only entries you add or change are checked. Editing just the
+  text keeps the original onset and duration exactly.
+* An offset earlier than the onset on the same day is taken as the next day (an event
+  that runs past midnight).
+* Large files open in the background with a spinner, so the main window stays usable.
+* Closing the editor, or the main window, with unsaved changes asks **Save / Don't save /
+  Cancel**; closing while a save is running waits for it to finish.
 * Annotation data that can't be read is **removed on saving** (the editor says how many
   records are affected); readable annotations, record time stamps and EEG data are kept.
   Damaged time stamps in continuous recordings are rebuilt; interrupted (EDF+D)

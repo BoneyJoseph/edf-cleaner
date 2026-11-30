@@ -113,6 +113,10 @@ class Annotation:
     duration: Decimal | None
     text: str
     key: tuple[int, int, int] | None = None    # (block, tal, text) for stored ones
+    # for an edited annotation: its original (onset, duration). If the times were
+    # not changed, they are not re-checked (recording systems sometimes store
+    # annotations just past the end of the file, and those must stay editable)
+    orig_times: tuple | None = field(default=None, compare=False)
 
     def tal(self) -> TAL:
         return TAL(fmt_seconds(self.onset, True),
@@ -276,8 +280,13 @@ class AnnotationDoc:
         return None if self.start is None else self.start + timedelta(seconds=float(onset))
 
     def validate(self, a: Annotation) -> None:
+        """Checks for a new or edited annotation (stored ones are not re-checked)."""
+        if a.key is not None:
+            return
         if not a.text:
             raise AnnotationError("Enter the annotation text.")
+        if a.orig_times is not None and a.orig_times == (a.onset, a.duration):
+            return                         # times unchanged: keep them as they were
         if a.onset < 0 or a.onset > self.length:
             raise AnnotationError("The onset is outside the recording.")
         if a.duration is not None and a.duration < 0:
@@ -339,7 +348,7 @@ class AnnotationDoc:
     def save(self, working: list[Annotation], progress=None) -> str:
         """Write the working list to the file. Returns 'in-place' or 'rewrite'."""
         for a in working:
-            self.validate(a)
+            self.validate(a)            # only new or edited ones are checked
         mode, changed = self.plan(working)
         expected = Counter(a.signature() for a in working)
         if mode == "in-place":
@@ -371,6 +380,53 @@ class AnnotationDoc:
         self._rewrite(working, expected, progress)
         return mode
 
+    # ---- packing for a rewrite
+    @staticmethod
+    def _pack(stamps: list[bytes], starts: list[Decimal], working: list[Annotation],
+              old_block: int) -> tuple[list[list[TAL]], int]:
+        """Choose the annotation block size and place every annotation.
+
+        Each annotation goes into the record whose time covers its onset, or, if
+        that record is full, the next records with room (EDF+ allows any record).
+        The block size only needs to fit the longest single entry plus an even
+        share of the total, so a burst of detections in one second no longer
+        makes every record of the file bigger."""
+        n_rec = len(stamps)
+        tals = [(a.onset, a.tal()) for a in sorted(working, key=lambda a: a.onset)]
+        sizes = [len(t.to_bytes()) for _, t in tals]
+        stamp_len = [len(TAL(s, None, [b""], True).to_bytes()) for s in stamps]
+        longest = max(sizes, default=0)
+        share = -(-sum(sizes) // n_rec)                     # ceiling division
+        block = max(old_block, max(stamp_len) + longest + HEADROOM,
+                    max(stamp_len) + share + HEADROOM)
+        while True:
+            per_record = [[TAL(s, None, [b""], True)] for s in stamps]
+            free = [block - stamp_len[r] for r in range(n_rec)]
+            cursor = 0                                      # spill pointer (moves forward)
+            ok = True
+            for (onset, tal), size in zip(tals, sizes):
+                home = max(0, min(n_rec - 1, bisect_right(starts, onset) - 1))
+                rec = home if free[home] >= size else None
+                if rec is None:
+                    r = max(home + 1, cursor)
+                    while r < n_rec and free[r] < size:
+                        r += 1
+                    if r < n_rec:
+                        rec, cursor = r, r
+                    else:                                    # nothing ahead: look behind
+                        r = home - 1
+                        while r >= 0 and free[r] < size:
+                            r -= 1
+                        rec = r if r >= 0 else None
+                if rec is None:
+                    ok = False
+                    break
+                per_record[rec].append(tal)
+                free[rec] -= size
+            if ok:
+                return per_record, block
+            block = int(block * 1.5) + 2                   # rare: fragmentation, retry
+
     # ---- full rewrite (bigger or new annotation channel)
     def _rewrite(self, working: list[Annotation], expected: Counter, progress) -> None:
         h = self.header
@@ -387,11 +443,9 @@ class AnnotationDoc:
             else:
                 stamps.append(fmt_seconds(self.record_starts[r], True))
         starts = [_num(s) for s in stamps]
-        per_record: list[list[TAL]] = [[TAL(s, None, [b""], True)] for s in stamps]
-        for a in sorted(working, key=lambda a: a.onset):
-            home = max(0, min(n_rec - 1, bisect_right(starts, a.onset) - 1))
-            per_record[home].append(a.tal())
-        need = max(sum(len(t.to_bytes()) for t in tals) for tals in per_record)
+        per_record, need = self._pack(stamps, starts, working,
+                                      2 * h.samples_per_record[h.annotation_signals[0]]
+                                      if h.annotation_signals else 0)
 
         ann = h.annotation_signals
         fields = [[h.signal_raw[sum(SIG_FIELDS[:k]) * h.ns + w * i:
@@ -400,13 +454,13 @@ class AnnotationDoc:
         old_sizes = [2 * n for n in h.samples_per_record]
         if ann:
             target = ann[0]
-            new_block = max(old_sizes[target], need + HEADROOM)
+            new_block = max(old_sizes[target], need)
             new_block += new_block % 2
             fields[SPR_FIELD][target] = _fit(str(new_block // 2), 8)
             new_ns = h.ns
         else:
             target = h.ns
-            new_block = max(DEFAULT_BLOCK, need + HEADROOM)
+            new_block = max(DEFAULT_BLOCK, need)
             new_block += new_block % 2
             for k, w in enumerate(SIG_FIELDS):
                 value = NEW_CHANNEL[k] if k != SPR_FIELD else str(new_block // 2)

@@ -154,6 +154,8 @@ class AnnotationDialog(tk.Toplevel):
             self.v_dur.set(fmt_duration(initial.duration).replace(" s", ""))
         elif self.clock_mode:
             self.v_off_day.set(self.v_on_day.get())
+        self.initial = initial
+        self._initial_fields = self._fields()      # to tell whether times were changed
         for v in (self.v_on_day, self.v_on_time, self.v_off_day, self.v_off_time):
             v.trace_add("write", lambda *_: self._offset_changed())
         self.v_dur.trace_add("write", lambda *_: self._duration_changed())
@@ -196,6 +198,18 @@ class AnnotationDialog(tk.Toplevel):
         day = int(v_day.get().split()[1]) - 1 if v_day.get() else 0
         return Decimal(day * 86400) + t - start_of_day_seconds(self.doc)
 
+    def _fields(self) -> tuple:
+        return (self.v_on_day.get(), self.v_on_time.get().strip(), self.v_off_day.get(),
+                self.v_off_time.get().strip(), self.v_dur.get().strip())
+
+    def _next_day(self, v_day: tk.StringVar) -> bool:
+        """Move a day picker one day on (for an offset after midnight)."""
+        days = self._days()
+        if v_day.get() in days and days.index(v_day.get()) + 1 < len(days):
+            v_day.set(days[days.index(v_day.get()) + 1])
+            return True
+        return False
+
     def _offset_changed(self) -> None:
         if self._linking:
             return
@@ -205,6 +219,10 @@ class AnnotationDialog(tk.Toplevel):
         except (ValueError, InvalidOperation, IndexError):
             return
         self._linking = True
+        if (on is not None and off is not None and off < on and self.clock_mode
+                and self.v_off_day.get() == self.v_on_day.get()
+                and self._next_day(self.v_off_day)):
+            off += 86400                     # e.g. onset 23:58, offset 00:02 -> next day
         if on is not None and off is not None:
             self.v_dur.set(fmt_duration(off - on).replace(" s", ""))
         elif off is None:
@@ -238,7 +256,12 @@ class AnnotationDialog(tk.Toplevel):
             off = self._get_point(self.v_off_day, self.v_off_time)
             if dur is None and off is not None:
                 dur = off - on
-            ann = Annotation(on, dur, text)
+            orig = None
+            if self.initial is not None:
+                orig = (self.initial.onset, self.initial.duration)
+                if self._fields() == self._initial_fields:
+                    on, dur = orig           # times untouched: keep them exactly
+            ann = Annotation(on, dur, text, orig_times=orig)
             self.doc.validate(ann)
         except AnnotationError as e:      # checked first: it is also a ValueError
             self.l_err.configure(text=str(e))
@@ -359,10 +382,17 @@ class AnnotationEditor(tk.Toplevel):
 
         self.v_filter.trace_add("write", lambda *_: self._refresh())
         self.protocol("WM_DELETE_WINDOW", self._close)
-        self._refresh()
-        self.update_idletasks()
         self.minsize(u(780), u(520))
         self.geometry(f"{u(860)}x{u(620)}")
+        self._update_state()
+        self.l_status.configure(text="Loading the list…")
+        # fill the table once the window is on screen: Tk inserts rows into a
+        # visible table many times faster (20,000 rows: ~0.2 s instead of ~3 s)
+        self.after(30, self._first_fill)
+
+    def _first_fill(self) -> None:
+        self.update_idletasks()
+        self._refresh()
 
     # ---- table
     def _key(self, a: Annotation):
@@ -496,12 +526,18 @@ class AnnotationEditor(tk.Toplevel):
         if not name:
             return
         rows = sorted(self.work, key=lambda a: a.onset)
-        with open(name, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            w.writerow(["clock_time", "seconds_from_start", "duration_s", "annotation"])
-            for a in rows:
-                w.writerow([fmt_clock(self.doc, a.onset).replace("  ", " "), f"{a.onset:f}",
-                            "" if a.duration is None else f"{a.duration:f}", a.text])
+        try:
+            with open(name, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["clock_time", "seconds_from_start", "duration_s", "annotation"])
+                for a in rows:
+                    w.writerow([fmt_clock(self.doc, a.onset).replace("  ", " "), f"{a.onset:f}",
+                                "" if a.duration is None else f"{a.duration:f}", a.text])
+        except OSError as e:
+            self.l_status.configure(text="Not exported")
+            messagebox.showerror(APP_NAME, f"The annotations could not be exported:\n\n{e}",
+                                 parent=self)
+            return
         self.l_status.configure(text=f"Exported {len(rows):,} annotations")
 
     def _save(self) -> None:

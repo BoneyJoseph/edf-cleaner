@@ -155,7 +155,8 @@ def test_failure_after_writing_is_flagged_in_summary(app, tmp_path, monkeypatch)
 # --- annotation editor ---------------------------------------------------------
 
 def open_editor(app, path):
-    app.open_editor(path)
+    app.open_editor(path)                          # reads in the background
+    assert pump(app, lambda: app.editor is not None and app.editor.winfo_exists(), timeout=15)
     ed = app.editor
     pump(app, lambda: ed.winfo_ismapped(), timeout=5)
     return ed
@@ -251,3 +252,89 @@ def test_closing_editor_allows_cleaning_again(app, tmp_path):
     assert app.b_run.instate(["disabled"])
     ed._close()
     assert pump(app, lambda: app.b_run.instate(["!disabled"]))
+
+
+def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
+    from conftest import make_edf
+    from edf_deid import annotations
+    p = make_edf(tmp_path / "a.edf", edfplus=True)
+    orig = annotations.AnnotationDoc.load.__func__
+    def slow(cls, path):
+        time.sleep(0.6)
+        return orig(cls, path)
+    monkeypatch.setattr(annotations.AnnotationDoc, "load", classmethod(slow))
+    app.open_editor(p)
+    app.root.update()
+    assert app.editor is None                          # window not blocked: still reading
+    assert str(app.l_status.cget("text")).startswith("Opening")
+    assert app.spinner.winfo_manager() == "grid" and app.b_run.instate(["disabled"])
+    assert pump(app, lambda: app.editor is not None, timeout=10)
+    assert app.spinner.winfo_manager() == "" and app.l_status.cget("text") == "Ready"
+
+
+def test_close_app_asks_about_unsaved_annotations(app, tmp_path, monkeypatch):
+    from conftest import make_edf
+    from tkinter import messagebox
+    p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(1, "Spike")])
+    ed = open_editor(app, p)
+    ed.work = []
+    ed._mark()
+    asked = []
+    monkeypatch.setattr(messagebox, "askyesnocancel",
+                        lambda *a, **k: asked.append(a[1]) or None)      # Cancel
+    destroyed = []
+    monkeypatch.setattr(app.root, "destroy", lambda: destroyed.append(1))
+    app.on_close()
+    assert asked and not destroyed and ed.winfo_exists()                  # stays open
+    ed.saving = True
+    app.on_close()                                                        # save running
+    assert not destroyed
+    ed.saving = False
+    monkeypatch.setattr(messagebox, "askyesnocancel", lambda *a, **k: False)  # Don't save
+    app.on_close()
+    assert destroyed
+
+
+def test_export_error_is_reported(app, tmp_path, monkeypatch):
+    from conftest import make_edf
+    from tkinter import filedialog, messagebox
+    p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(1, "Spike")])
+    ed = open_editor(app, p)
+    shown = []
+    monkeypatch.setattr(messagebox, "showerror", lambda *a, **k: shown.append(a[1]))
+    monkeypatch.setattr(filedialog, "asksaveasfilename",
+                        lambda **k: str(tmp_path / "missing_dir" / "x.csv"))
+    ed._export()
+    assert shown and "could not be exported" in shown[0]
+    monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "ok.csv"))
+    ed._export()
+    assert "Spike" in (tmp_path / "ok.csv").read_text(encoding="utf-8-sig")
+
+
+def test_offset_after_midnight_moves_to_next_day(app, tmp_path):
+    from decimal import Decimal
+    from conftest import make_edf
+    from edf_deid.annot_gui import AnnotationDialog
+    p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=600,
+                 startdate="05.03.19", starttime="23.55.00")
+    ed = open_editor(app, p)
+    dlg = AnnotationDialog(ed, ed.theme, ed.doc, None, "Add annotation")
+    dlg.v_text.set("Seizure")
+    dlg.v_on_time.set("23:58:00")                    # Day 1
+    dlg.v_off_time.set("00:02:00")                   # same day picked -> moves to Day 2
+    assert dlg.v_off_day.get() == dlg._days()[1] and dlg.v_dur.get() == "240"
+    dlg._ok()
+    assert dlg.result.onset == Decimal(180) and dlg.result.duration == Decimal(240)
+
+
+def test_text_only_edit_keeps_exact_times(app, tmp_path):
+    from decimal import Decimal
+    from conftest import make_edf
+    from edf_deid.annot_gui import AnnotationDialog
+    p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(2.123456, "Seizure Dr X")])
+    ed = open_editor(app, p)
+    old = ed.work[0]
+    dlg = AnnotationDialog(ed, ed.theme, ed.doc, old, "Edit annotation")
+    dlg.v_text.set("Seizure")
+    dlg._ok()
+    assert dlg.result.onset == Decimal("2.123456")   # not rounded to 2.123
