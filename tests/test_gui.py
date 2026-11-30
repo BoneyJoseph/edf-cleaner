@@ -9,12 +9,25 @@ import pytest
 tk = pytest.importorskip("tkinter")
 
 
+def _new_root():
+    """A fresh Tk root. Right after another test closed its window, Windows can
+    refuse the first attempt, so try twice. Only a missing display (Linux CI)
+    is a reason to skip; on Windows a failure is reported, never hidden."""
+    import sys
+    for attempt in range(2):
+        try:
+            return tk.Tk()
+        except tk.TclError as e:
+            err = e
+            time.sleep(0.5)
+    if sys.platform == "win32":
+        raise err
+    pytest.skip(f"no display ({err})")
+
+
 @pytest.fixture
 def app(monkeypatch):
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("no display")
+    root = _new_root()
     # never block on a real dialog: confirm by default (tests can override)
     from tkinter import messagebox
     monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
