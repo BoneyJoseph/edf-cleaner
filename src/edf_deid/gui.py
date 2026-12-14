@@ -12,10 +12,20 @@ from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, CREDIT
-from .core import (EDF_EXTENSIONS, MAX_SUBJECT_ID_LEN, MAX_YEAR, MIN_YEAR, BatchResult,
-                   Options, ScanSummary, find_edf_files, run_batch, scan,
-                   validate_subject_id)
+from . import APP_NAME, CREDIT, __version__
+from .core import (
+    EDF_EXTENSIONS,
+    MAX_SUBJECT_ID_LEN,
+    MAX_YEAR,
+    MIN_YEAR,
+    BatchResult,
+    Options,
+    ScanSummary,
+    find_edf_files,
+    run_batch,
+    scan,
+    validate_subject_id,
+)
 from .datepicker import DatePicker
 from .theme import Theme
 from .widgets import ResearchBanner, Spinner, Tooltip
@@ -49,7 +59,7 @@ def _set_icon(root: tk.Tk) -> None:
     """Window + taskbar icon (the exe itself gets the .ico from PyInstaller)."""
     try:
         if sys.platform == "win32":
-            import ctypes   # own taskbar group/icon instead of python.exe's
+            import ctypes  # own taskbar group/icon instead of python.exe's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BNEL.EDFCleaner")
             root.iconbitmap(default=str(ASSETS / "app-icon.ico"))
         else:
@@ -98,6 +108,8 @@ class App(ttk.Frame):
         self.v_subject = tk.StringVar()
         self.v_recursive = tk.BooleanVar(value=False)
         self.v_copy = tk.BooleanVar(value=False)
+        self.v_verify = tk.BooleanVar(value=False)
+        self.v_neutral = tk.BooleanVar(value=False)
         self.v_annot = tk.BooleanVar(value=False)
         self.v_sex = tk.BooleanVar(value=False)
         self.v_age = tk.BooleanVar(value=False)
@@ -215,17 +227,28 @@ class App(ttk.Frame):
             text="Create a de-identified copy in the same folder (keeps the originals)")
         self.k_copy.grid(row=5, column=1, columnspan=2, sticky="w", pady=(u(3), 0))
 
-        row_label("EDF+ files", 6)
+        review = ttk.Frame(c, style="Inner.TFrame")
+        review.grid(row=6, column=1, columnspan=2, sticky="w", pady=(u(8), 0))
+        self.k_neutral = ttk.Checkbutton(review, variable=self.v_neutral,
+                                         text="Use numbered copy names")
+        self.k_neutral.grid(row=0, column=0, sticky="w", padx=(0, u(20)))
+        Tooltip(self.k_neutral, "Use recording_000001_deid.edf and similar names for copies.")
+        self.k_verify = ttk.Checkbutton(review, variable=self.v_verify,
+                                        text="Verify all samples (slower)")
+        self.k_verify.grid(row=0, column=1, sticky="w")
+        Tooltip(self.k_verify, "Compare the entire recording using SHA-256. This reads all EEG data.")
+
+        row_label("EDF+ files", 7)
         c.grid_rowconfigure(6, pad=0)
         plus = ttk.Frame(c, style="Inner.TFrame")
-        plus.grid(row=6, column=1, columnspan=2, sticky="w", pady=(u(10), 0))
+        plus.grid(row=7, column=1, columnspan=2, sticky="w", pady=(u(10), 0))
         self.k_sex = ttk.Checkbutton(plus, variable=self.v_sex, text="Keep patient sex")
         self.k_age = ttk.Checkbutton(plus, variable=self.v_age, text="Keep age at recording")
         self.k_annot = ttk.Checkbutton(plus, variable=self.v_annot, text="Remove all annotations")
         for i, w in enumerate((self.k_sex, self.k_age, self.k_annot)):
             w.grid(row=0, column=i, sticky="w", padx=(0, u(20)))
         Tooltip(self.k_age, "The birthdate moves with the recording date, so the age "
-                            "stays exact. Ages of 90 and over are removed.")
+                            "is preserved in days. Ages of 90 and over and unshifted birthdates are removed.")
         self._plus_tip = Tooltip(plus, lambda: "This selection has no EDF+ files."
                                  if self._no_plus() else "")
         Tooltip(self.k_annot, lambda: "None of the selected files has an annotation "
@@ -273,7 +296,7 @@ class App(ttk.Frame):
             row=0, column=1, sticky="e", padx=(u(16), 0))
 
         self._inputs = [self.e_folder, self.k_recursive, self.e_subject, self.date,
-                        self.k_copy, self.k_sex, self.k_age, self.k_annot,
+                        self.k_copy, self.k_neutral, self.k_verify, self.k_sex, self.k_age, self.k_annot,
                         self.b_folder, self.b_files, self.b_open, self.b_annot]
 
     # ======================================================================
@@ -357,6 +380,11 @@ class App(ttk.Frame):
     # background scan of the selection (headers only)
     # ======================================================================
     def _schedule_scan(self) -> None:
+        # Invalidate synchronously, including during the debounce interval.
+        self.scan_token += 1
+        self.summary = None
+        self._scan_running = False
+        self._scan_message("Checking selection…")
         if self._scan_job:
             self.after_cancel(self._scan_job)
         self._scan_job = self.after(250, self._start_scan)
@@ -377,12 +405,9 @@ class App(ttk.Frame):
             self._scan_message("Drop a folder here, or use Import folder"
                                if self.dnd else "Use Import folder or Add files")
             return
-        if self.sel_files is None and not Path(folder).is_dir():
-            self._scan_message("Folder not found", error=True)
-            return
         self._scan_message("Checking files…")
         opts = self._gather_options()
-        files = self.sel_files
+        files = tuple(self.sel_files) if self.sel_files is not None else None
 
         def work():
             try:
@@ -470,6 +495,8 @@ class App(ttk.Frame):
         for w in self._inputs:
             w.state(["disabled"] if busy else ["!disabled"])
         if not busy:
+            if not self.v_copy.get():
+                self.k_neutral.state(["disabled"])
             if self._no_plus():                  # sex/age live in EDF+ subfields
                 for w in (self.k_sex, self.k_age):
                     w.state(["disabled"])
@@ -500,7 +527,7 @@ class App(ttk.Frame):
         if self.sel_files:
             return self.sel_files[0].parent
         p = Path(self.v_folder.get().strip()) if self.v_folder.get().strip() else None
-        return p if p and p.is_dir() else None
+        return p if p and self.summary else None
 
     def _open_annotations(self) -> None:
         if self.worker is not None:
@@ -593,7 +620,8 @@ class App(ttk.Frame):
                        date_mode="fixed",   # only the date changes; time is kept
                        keep_sex=self.v_sex.get(), keep_age=self.v_age.get(),
                        remove_annotations=self.v_annot.get(),
-                       make_copy=self.v_copy.get(),
+                       make_copy=self.v_copy.get(), verify_all=self.v_verify.get(),
+                       neutral_names=self.v_copy.get() and self.v_neutral.get(),
                        recursive=self.v_recursive.get() and self.sel_files is None)
 
     def _date(self) -> date:
@@ -634,32 +662,46 @@ class App(ttk.Frame):
         if not self._check_date():
             self.date.entry.focus_set()
             return
-        opts = self._gather_options()
-        try:
-            files = ([f for f in self.sel_files if f.is_file()] if self.sel_files is not None
-                     else find_edf_files(self.v_folder.get().strip(), opts))
-        except OSError as e:
-            messagebox.showerror(APP_NAME, str(e), parent=self.root)
+        if (self.worker is not None or self._opening or self.summary is None
+                or (self.editor is not None and self.editor.winfo_exists())):
             return
+        opts = self._gather_options()
+        summary = self.summary
+        reviewed = dict(summary.revisions)
+        files = list(reviewed)
         if not files:
+            return
+        action = (f"Create {_plural(len(files), 'copy', 'copies')} in the source folders?"
+                  if opts.make_copy else
+                  f"This will permanently overwrite {_plural(len(files), 'original file')}.")
+        review = ["Check channel labels, transducers and filter descriptions for identifiers."]
+        if not opts.neutral_names:
+            review.append("Source filenames are retained in full or as copy stems.")
+        if summary.annotated and not opts.remove_annotations:
+            review.append("Annotation text will be kept and may contain identifiers.")
+        if opts.keep_age and summary.edfplus:
+            review.append("Age is kept only when the recording date changes and age is under 90.")
+        if opts.keep_sex and summary.edfplus:
+            review.append("Patient sex is retained where available.")
+        if summary.bad:
+            review.append(f"{len(summary.bad)} unreadable files will be skipped.")
+        review.append("All sample bytes will be checked." if opts.verify_all else
+                      "Verification covers headers and any scrubbed annotation channels.")
+        if not opts.make_copy:
+            review.append("Select Create a de-identified copy to keep the originals.")
+        if not messagebox.askyesno(APP_NAME, action + "\n\n" + "\n".join(review) + "\n\nContinue?",
+                                   icon="warning", default="no", parent=self.root):
+            return
+        if self.summary is not summary or self._gather_options() != opts:
             self._schedule_scan()
             return
-        if not opts.make_copy:
-            ok = messagebox.askyesno(
-                APP_NAME,
-                f"This will permanently overwrite {_plural(len(files), 'original file')}."
-                "\n\nTick “Create a de-identified copy” to keep the originals instead."
-                "\n\nContinue?",
-                icon="warning", default="no", parent=self.root)
-            if not ok:
-                return
         self.stop_event.clear()
         folder = self.v_folder.get().strip() or str(files[0].parent)
         self.last_output_dir = self._output_dir()
 
         def work():
             try:
-                res = run_batch(folder, opts, files=files,
+                res = run_batch(folder, opts, files=files, reviewed=reviewed,
                                 progress=lambda i, n, name: self.queue.put(("progress", i, n, name)),
                                 should_stop=self.stop_event.is_set)
                 self.queue.put(("done", res))
@@ -732,6 +774,7 @@ class App(ttk.Frame):
             self.l_status.configure(text="Nothing was changed")
             messagebox.showerror(APP_NAME, res.aborted + "\n\nNothing was changed.",
                                  parent=self.root)
+            self._schedule_scan()
             return
         ok, bad = res.ok, res.failed
         bad_changed = [f for f in bad if f.changed]
@@ -809,7 +852,7 @@ class App(ttk.Frame):
 def main() -> None:
     _enable_hidpi()
     root = tk.Tk()
-    root.title(APP_NAME)
+    root.title(f"{APP_NAME} {__version__}")
     _set_icon(root)
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)

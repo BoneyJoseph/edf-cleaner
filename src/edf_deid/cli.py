@@ -7,8 +7,14 @@ import sys
 from datetime import date
 
 from . import APP_NAME, __version__
-from .core import (Options, check_year, find_edf_files, plan, run_batch,
-                   validate_subject_id)
+from .core import (
+    Options,
+    check_year,
+    find_edf_files,
+    plan,
+    run_batch,
+    validate_subject_id,
+)
 
 
 def _date(text: str) -> date:
@@ -38,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-age", action="store_true",
                    help="EDF+: keep the exact age at recording by shifting the "
                         "birthdate with the recording date (90+ is removed)")
+    p.add_argument("--verify-all", action="store_true",
+                   help="also compare the entire recording body using SHA-256 (extra reads)")
+    p.add_argument("--neutral-names", action="store_true",
+                   help="with --copy, use recording_000001_deid.edf etc. instead of source names")
     p.add_argument("--copy", action="store_true",
                    help="write <name>_deid.edf next to each file instead of "
                         "overwriting the original")
@@ -58,7 +68,8 @@ def main(argv: list[str] | None = None) -> int:
                    clear_time=a.clear_time,
                    remove_annotations=a.remove_annotations,
                    keep_sex=a.keep_sex, keep_age=a.keep_age,
-                   make_copy=a.copy, recursive=a.recursive)
+                   make_copy=a.copy, recursive=a.recursive, verify_all=a.verify_all,
+                   neutral_names=a.neutral_names)
     try:
         validate_subject_id(opts.subject_id)
         check_year(opts.target_date)
@@ -71,16 +82,26 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if a.dry_run:
-        items, abort = plan(files, opts)
+        try:
+            items, abort = plan(files, opts)
+        except (ValueError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        if abort:
+            print(f"ABORT {abort}", file=sys.stderr)
+            return 2
+        print("Header and destination preview only. Record contents have not been checked.")
         for i in items:
             if i.error:
                 print(f"SKIP  {i.path.name}: {i.error}")
             else:
                 kind = "EDF+" if i.header.is_edfplus else "EDF "
                 print(f"OK    {i.path.name} [{kind}] -> {i.new_start:%Y-%m-%d %H:%M:%S}")
-        if abort:
-            print(f"ABORT {abort}")
-        return 0
+                if i.destination:
+                    print(f"      Copy to {i.destination.name}")
+                for warning in i.warnings:
+                    print(f"WARN  {warning}")
+        return 3 if any(i.error for i in items) else 0
 
     if not opts.make_copy and not a.yes:
         reply = input(f"Overwrite {len(files)} original file(s)? [y/N] ")
@@ -108,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
             elif f.annotations_removed:
                 note = f"  ({f.annotations_removed} annotation(s) removed)"
             print(f"DONE  {f.output.name}{note}")
+            for warning in f.warnings:
+                print(f"WARN  {f.output.name}: {warning}", file=sys.stderr)
     print(f"{len(res.ok)} done, {len(res.failed)} failed.")
     return 0 if not res.failed else 3
 

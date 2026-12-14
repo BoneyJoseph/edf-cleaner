@@ -1,0 +1,104 @@
+"""Coordinated writes and no-clobber publication in the destination folder."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True)
+class Revision:
+    device: int
+    inode: int
+    size: int
+    modified: int
+    header_hash: bytes
+
+    @classmethod
+    def capture(cls, stat, header):
+        return cls(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+                   hashlib.sha256(header).digest())
+
+    def check(self, path, f=None, *, header_length=0, after_write=False):
+        """Check the name *and* opened handle. Re-read layout before mutation."""
+        for st in (path.stat(),) if f is None else (path.stat(), os.fstat(f.fileno())):
+            if ((st.st_dev, st.st_ino, st.st_size) != (self.device, self.inode, self.size)
+                    or (not after_write and st.st_mtime_ns != self.modified)):
+                raise OSError("Recording changed or was replaced. Reload it before retrying.")
+        if header_length:
+            f.seek(0)
+            if hashlib.sha256(read_exact(f, header_length)).digest() != self.header_hash:
+                raise OSError("The recording header changed. Reload the file.")
+
+
+def read_exact(f, size):
+    data = f.read(size)
+    if len(data) != size:
+        raise OSError("Unexpected end of file. The recording may still be changing.")
+    return data
+
+
+def write_exact(f, data):
+    if f.write(data) != len(data):
+        raise OSError("Short write. Check available disk space.")
+
+
+def sync(f):
+    f.flush()
+    os.fsync(f.fileno())
+
+
+@contextmanager
+def source(path, revision, *, writable=False):
+    """Nonblocking cooperation across processes. Closing the handle unlocks it.
+
+    A Windows byte-range lock beyond the data avoids denying our read-back
+    handle access to the header. Readers of a copy need only a shared lock.
+    """
+    if writable and path.is_symlink():
+        raise OSError("Select the actual recording, not a symbolic link.")
+    with open(path, "r+b" if writable else "rb") as f:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(revision.size + 1)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK if writable else msvcrt.LK_NBRLCK, 1)
+                f.seek(0)
+            else:
+                import fcntl
+                task = fcntl.LOCK_EX if writable else fcntl.LOCK_SH
+                fcntl.flock(f.fileno(), task | fcntl.LOCK_NB)
+        except OSError as e:
+            raise OSError(f"Cannot lock recording. Close other writers and retry. {e}") from e
+        revision.check(path, f)
+        yield f
+
+
+@contextmanager
+def temporary_sibling(destination):
+    """Create privately and exclusively. Never remove a different file on error."""
+    fd, name = tempfile.mkstemp(dir=destination.parent, prefix=".edf-", suffix=".part")
+    path = Path(name)
+    owner = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "w+b") as stream:
+            yield path, stream
+    finally:
+        try:
+            if os.path.samestat(path.lstat(), owner):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def publish_copy(work: Path, dst: Path):
+    """Fail if the destination appeared after planning, even in a race."""
+    if os.name == "nt":
+        os.rename(work, dst)  # Windows rename refuses an existing destination
+    else:
+        # link is atomic, with no overwrite. The context manager unlinks work.
+        os.link(work, dst)
