@@ -7,17 +7,28 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 
 ---
 
+## Before using version 2.2.3
+
+Keep a separate backup. Close the acquisition software and wait for each recording to finish.
+Start with **Create a de-identified copy**, **Use numbered copy names** and
+**Verify all samples**. Select **Remove all annotations** only when the exported data
+should omit events. The default retains annotations and overwrites files after confirmation.
+Verify that the subject code, filenames, channel names, transducer and filter text,
+recording time and any retained events are appropriate for the intended recipient.
+A successful run checks file integrity within the selected scope. It cannot certify
+that a recording is suitable for release.
+
 ## What it changes
 
 | Part of the file | What happens |
 |---|---|
-| Patient field (MRN, sex, birthdate, name) | Replaced with your **Subject ID** (or `X`). Sex and birthdate are removed (`X`) unless you tick: **Keep patient sex** and/or **Keep age at recording** (EDF+ only). Age is kept by moving the birthdate by the same number of days as the recording date, so the age stays exact but the real birthdate is hidden. Ages 90 and over are always removed. With several recordings of one patient, each file's age is exact, but the shifted birthdates differ slightly between files (by the days between recordings). |
+| Patient field | Replaced with the subject ID. EDF+ defaults to unknown sex, birthdate and name. **Keep patient sex** retains M or F. **Keep age at recording** shifts the birthdate by the same number of days as the recording. Missing or invalid dates, age 90 or over, and a zero-day shift suppress the birthdate. A full shifted birthdate leaves 64 characters for the subject ID instead of 74. |
 | Recording field (start date, hospital code, technician, equipment) | Cleared. EDF+ files get `Startdate <new date> X X X`, as the standard requires. |
 | Start date | Set to **2000-01-01** (default) or the date you pick, for every file. |
 | Start time | **Kept as is.** |
-| EDF+ annotations | **Kept as is** (the app tells you which files have annotation channels; hand-typed text can contain names or dates). Optional: **Remove all annotations**. Record timing stamps are kept, so the file stays valid. Any channel named `EDF Annotations` is handled, even in files whose exporter forgot the `EDF+C` marker, and also in a last record cut short by truncation. |
+| EDF+ annotations | **Kept by default.** Removal cleans all physical annotation blocks and preserves validated record timing. It refuses malformed EDF+ timekeepers, inconsistent record counts and event-only recordings. A conventional annotation channel without an EDF+ marker is also scrubbed. |
 | Reserved fields (header and per channel) | Cleared, because some systems store vendor text there. EDF+ files keep their `EDF+C` / `EDF+D` marker exactly, so continuous vs interrupted timing is preserved. |
-| Channel names, units, ranges, filters, signal data | **Never changed.** Checked byte for byte after every file. |
+| Channel names, units, ranges, filters, signal data | Channel definitions are preserved and checked. **Verify all samples** adds a full SHA-256 comparison of the recording data. |
 | Windows file dates | Created / modified / accessed are set to the moment the file was de-identified, so they no longer hint at the recording date. |
 
 ### Using the app
@@ -31,7 +42,7 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 * The main button, **Clean** (as in BNEL Dicom Cleaner), says exactly what will happen
   ("Clean 12 files" / "Clean 12 files as copies"). While it runs, the button becomes
   **Cancel** with a spinner beside it, and the status bar shows "Cleaning 3 of 12…".
-  **Cancel** stops between files, so no file is left half-written.
+  **Cancel** stops during planning or between files. An active write finishes first.
   **Open folder** opens the folder in Explorer.
 * Look and banner match BNEL Dicom Cleaner: light theme, sage accent, and the
   "Research use only · Not a certified de-identification tool" banner.
@@ -53,10 +64,10 @@ start, duration, text):
 * **Saving** normally changes only the annotation bytes, in place, and leaves signal
   data untouched. If no record has room for a new or longer annotation, or the file has
   no annotation channel (plain EDF, which then becomes EDF+), the whole file is rewritten
-  into a new file, checked (annotations re-read, every signal byte compared), and only
-  then replaces the original. A rewrite grows the annotation space only as much as
-  needed: a burst of entries that doesn't fit its own record spills into nearby records
-  (EDF+ allows annotations in any record), so the file stays close to its original size.
+  into a temporary sibling. The editor verifies size, layout, timing, events and a SHA-256
+  digest of all waveform bytes before replacement. Existing events keep their record
+  associations, including pre-interval stimuli. New entries may use free space in other
+  records. A rewrite needs enough free space for the complete new file.
 * Existing annotations are saved as they are, even unusual ones (empty text, past the
   end of the recording); only entries you add or change are checked. Editing just the
   text keeps the original onset and duration exactly.
@@ -67,42 +78,63 @@ start, duration, text):
   Cancel**; closing while a save is running waits for it to finish.
 * Annotation data that can't be read is **removed on saving** (the editor says how many
   records are affected); readable annotations, record time stamps and EEG data are kept.
-  Damaged time stamps in continuous recordings are rebuilt; interrupted (EDF+D)
-  recordings with damaged time stamps are refused.
+  A missing continuous stamp is reconstructed only from consistent intact timestamps
+  including the fractional start. Interrupted recordings with missing or overlapping
+  timestamps and files with incomplete records are refused. Inspect damaged inputs
+  separately and keep the original even when a repair succeeds.
 * Cleaning is disabled while the editor is open, so a file is never changed by both.
 
 By default the originals are **overwritten**, after a confirmation prompt. Tick
 **Create a de-identified copy in the same folder** to keep them; you then get
 `name_deid.edf` next to each file (the original keeps its own dates).
 
-### Speed
+### High-density and high-rate EEG
 
-With annotations kept (the default) and overwrite mode, only the header is written:
-about 5 disk requests per file, however long the recording (like the original app).
-**Remove all annotations** has to read every data record once, in large sequential
-chunks (EDF+ keeps annotations inside every record, with no index). The annotations
-editor reads the file once when it opens; saving writes only the changed annotation
-bytes and verifies them by reading back just those bytes, so a save is near-instant
-even for long recordings. **Create a copy** has to copy the whole file first, so it takes as long as
-copying the file in Explorer.
+Channel offsets come from the individual samples-per-record fields. The cleaner does
+not resample, normalize, or decode waveform values. The existing header limit is 4,096
+signals including annotation channels. There is no 4 kHz sampling-rate ceiling.
+Tests cover 32, 128, 300, 320, 384 and 512 EEG channels at 4,000 to 8,192 Hz,
+including a record larger than 8 MiB and a mixed-rate layout. The editor shows
+microseconds for rates above 1,000 Hz and preserves original times during text-only
+edits. The CSV seconds column retains the full stored decimal value. Always check the
+specific acquisition format with your downstream reader.
 
-### Safety checks (new in v2)
+The default overwrite reads and verifies headers without a waveform pass. Annotation
+scans group small records and seek directly across wide waveform ranges. Continuous
+timing is calculated on demand. An edit plans once on a worker, prepares only changed
+blocks, compares their original contents and verifies the result from disk.
+Memory for the editor still depends on record count, annotation count and text length.
+Copies, full verification and rewrites must transfer the full recording. Network shares
+can have very different seek latency and throughput.
 
-* Every file is checked first (version field, header size, signal count). Files that
-  aren't valid EDF (BDF, a renamed zip, a truncated header) are **skipped and left
-  untouched**, and listed at the end.
-* All header fields are written as fixed-width ASCII bytes, so a field can never spill
-  into the next one. Non-ASCII or too-long Subject IDs are refused before anything is
-  written.
-* After writing, the header is read back and compared byte by byte, including the
-  channel definitions.
-* Copies are written to `*.part` first and renamed only when complete; a copy that fails
-  its check is deleted, so no unfinished copy is left behind.
-* When removing annotations, every record is checked before the first byte is written,
-  so a malformed file is skipped rather than left half-cleaned.
-* The final summary separates files that failed **before** anything was written (left
-  unchanged) from the rare case of a failure **after** writing had started in overwrite
-  mode (flagged as "may be partly changed - check these files").
+### Write and verification safeguards
+
+* The reviewed file list is frozen. Changes to a selected recording trigger a conflict.
+  The execution path compares file identity, size, modification time and a header digest.
+  OS locks coordinate participating writers. Always work on stable files. Uncooperative
+  external writers and network filesystems can limit these protections.
+* The cleaner checks physical coverage, accepts an unknown count of -1 and rejects
+  mismatched counts. Only length-preserving removal can handle a short last annotation
+  block after all waveform data, with a warning and validated EDF+ timing. No sample
+  bytes are trimmed or padded to repair a partial recording.
+* Batch planning encodes the proposed fixed headers, checks destination collisions
+  and fails early on invalid shared options. Unreadable inputs are skipped in fixed mode.
+  Each in-place scrub validates timekeepers before changing that file. Every removal
+  compares the resulting annotation bytes across **all** records against the expected
+  digest. In-place scrub plans spill sanitized blocks and hashes to temporary storage
+  when needed. No raw identifier text is written to that log.
+* Copies stream directly to unique temporary files. Removal writes cleaned annotation
+  blocks there from the start. Verification precedes publication. Existing outputs
+  are never overwritten. Windows uses no-overwrite rename. POSIX requires hard-link
+  support on the destination volume. Numbered filenames start at 000001 per batch.
+* **Verify all samples** compares SHA-256 digests of the expected and actual body.
+  For in-place removal it compares waveform bytes and annotation bytes separately.
+  Full checks add read time. An in-place editor write attempts to roll back changed
+  annotation ranges on error and reports recovery failures. A power loss can still
+  interrupt a write. Batch overwrite is not transactional. Check all failures marked
+  as possibly changed against a backup.
+* CSV export requires a separate .csv path and rejects aliases of the source. A CSV
+  contains the text you export. Treat it as sensitive until reviewed.
 
 ## Download (Windows)
 
@@ -127,17 +159,16 @@ edf-cleaner                 # GUI
 edf-deid FOLDER --help      # command line
 ```
 
-Command-line example (dry run first, nothing is written):
+Preview the chosen headers and destinations, then create verified, numbered copies.
 
 ```bash
-edf-deid "D:/study/P07" -s P07 -d 2000-01-01 --dry-run
-edf-deid "D:/study/P07" -s P07 -d 2000-01-01 --keep-sex --keep-age
+edf-deid "D:/study/P07" -s P07 --copy --neutral-names --remove-annotations --verify-all --dry-run
+edf-deid "D:/study/P07" -s P07 --copy --neutral-names --remove-annotations --verify-all
 ```
 
-Same options as the app: `--keep-sex`, `--keep-age`, `--remove-annotations`, `--copy`,
-`--recursive`, plus `--dry-run` and `-y` (skip the overwrite prompt). Command line
-only, for special cases: `--shift` (move all files by the same number of days so the
-gaps between recordings are kept) and `--clear-time`.
+The dry run checks headers and output paths. It does not scan the record bodies.
+Use `--shift` to keep dates spaced by the original day intervals or `--clear-time`
+to set midnight. See the CLI help for all options. A failed preview or run returns a nonzero status.
 
 ## Development
 
@@ -149,13 +180,19 @@ pytest
 The tests build synthetic EDF/EDF+ files byte by byte and also round-trip files
 written by **pyedflib**, read back with **pyedflib** and **MNE**. `tests/test_gui.py`
 drives the window itself (button states, scanning, Cancel, summaries); it needs a display,
-so it runs on the Windows test machines and is skipped on Linux (run it locally with
-`xvfb-run pytest`). No real recordings are used, and `.gitignore` blocks `*.edf` so none
+so CI runs it on Windows and under Xvfb on Linux. No real recordings are used, and `.gitignore` blocks `*.edf` so none
 can be committed by accident.
 
-**Version:** set only in `src/edf_deid/__init__.py` (the package reads it from there).
-**Release:** `git tag v2.x.y && git push --tags`; GitHub Actions builds the Windows zip and
-attaches it with its checksum to a Release.
+Run the synthetic benchmarks with `python tools/benchmark.py short --repeats 3`.
+For a 4.5 GiB input use `large` with at least 11 GiB of free temporary storage.
+The optional Linux `sparse-day` profile tests 24 hours of 384-channel offsets at
+4,096 Hz using a sparse file. It omits copies and full rewrites. Set TMPDIR to
+a suitable test filesystem. No production recordings are required.
+
+The version comes from `src/edf_deid/__init__.py`. The Windows build runs a synthetic
+320-channel scrub with the packaged executable, checks all samples and opens the GUI.
+For a release push a matching version tag. The release job depends on both the Windows
+build and the test matrix for that exact tagged commit.
 
 **Build tools** are pinned in `packaging/requirements-build.txt`, and the GitHub Actions
 steps are pinned to exact commits, so builds only change when this repo changes. Only the

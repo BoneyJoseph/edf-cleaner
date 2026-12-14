@@ -7,12 +7,17 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read      # only the release job below may write
 
 jobs:
+  tagged_tests:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   build:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -34,6 +39,9 @@ jobs:
         run: |
           $v = (python -c "import edf_deid; print(edf_deid.__version__)").Trim()
           if (-not $v) { throw 'version not found' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag does not match the package version $v"
+          }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       # --onedir (not --onefile): a one-file exe unpacks itself into
@@ -58,6 +66,9 @@ jobs:
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  BNEL-EDF-Cleaner-$v-Windows-x64.zip" | Out-File -Encoding ascii "$zip.sha256"
           "exe=$folder/BNEL EDF Cleaner.exe" >> $env:GITHUB_OUTPUT
+
+      - name: Verify high-density EEG round trip with packaged EXE
+        run: python packaging/check_frozen.py "${{ steps.pkg.outputs.exe }}"
 
       - name: Verify the app opens on Windows (and take a screenshot)
         shell: pwsh
@@ -105,7 +116,7 @@ jobs:
   release:
     # only for version tags; the only job allowed to write to the repo
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, tagged_tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write

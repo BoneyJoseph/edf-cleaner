@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import csv
-import math
+import io
+import os
 import queue
 import threading
 import tkinter as tk
@@ -12,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME
+from . import APP_NAME, storage
 from .annotations import Annotation, AnnotationDoc, AnnotationError, clean_text
 from .theme import Theme
 from .widgets import Spinner, Tooltip
@@ -24,12 +25,18 @@ HEADINGS = {"clock": "Clock time", "elapsed": "From start", "duration": "Duratio
 
 # --- time helpers --------------------------------------------------------------
 
-def fmt_elapsed(sec: Decimal) -> str:
-    total_ms = int((sec * 1000).to_integral_value())
-    h, rem = divmod(total_ms, 3_600_000)
-    m, rem = divmod(rem, 60_000)
-    s, ms = divmod(rem, 1000)
-    return f"{h}:{m:02d}:{s:02d}.{ms:03d}"
+def _format_ticks(ticks, scale, digits, width=1):
+    whole, fraction = divmod(ticks, scale)
+    hours, seconds = divmod(whole, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:0{width}d}:{minutes:02d}:{seconds:02d}.{fraction:0{digits}d}"
+
+
+def fmt_elapsed(sec: Decimal, digits=3) -> str:
+    scale = 10 ** digits
+    ticks = int((sec * scale).to_integral_value())
+    sign = "-" if ticks < 0 else ""
+    return sign + _format_ticks(abs(ticks), scale, digits)
 
 
 def fmt_duration(d: Decimal | None) -> str:
@@ -50,12 +57,10 @@ def fmt_clock(doc: AnnotationDoc, onset: Decimal) -> str:
     if doc.start is None:
         return ""
     t = start_of_day_seconds(doc) + onset
-    day, sec = divmod(t, 86400)
-    total_ms = int((sec * 1000).to_integral_value())
-    h, rem = divmod(total_ms, 3_600_000)
-    m, rem = divmod(rem, 60_000)
-    s, ms = divmod(rem, 1000)
-    return f"Day {int(day) + 1}  {h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+    digits = doc.display_digits
+    scale = 10 ** digits
+    day, ticks = divmod(int((t * scale).to_integral_value()), 86400 * scale)
+    return f"Day {day + 1}  " + _format_ticks(ticks, scale, digits, width=2)
 
 
 def parse_time(text: str) -> Decimal:
@@ -65,7 +70,7 @@ def parse_time(text: str) -> Decimal:
         raise ValueError
     h, m = int(parts[0]), int(parts[1])
     s = Decimal(parts[2]) if len(parts) == 3 else Decimal(0)
-    if not (0 <= m < 60 and 0 <= s < 60 and h >= 0):
+    if not (s.is_finite() and 0 <= m < 60 and 0 <= s < 60 and h >= 0):
         raise ValueError
     return Decimal(h * 3600 + m * 60) + s
 
@@ -114,7 +119,7 @@ class AnnotationDialog(tk.Toplevel):
                 c = ttk.Combobox(box, textvariable=v_day, values=days, state="readonly",
                                  width=18)
                 c.grid(row=0, column=0)
-                e = ttk.Entry(box, textvariable=v_time, width=13)
+                e = ttk.Entry(box, textvariable=v_time, width=17)
                 e.grid(row=0, column=1, padx=(u(8), 0))
                 return c, e
 
@@ -125,15 +130,17 @@ class AnnotationDialog(tk.Toplevel):
             hint = "Clock time HH:MM:SS.sss. Leave Offset and Duration empty for a single time point."
         else:
             label("Onset (from start)", 1)
-            self.e_on = ttk.Entry(card, textvariable=self.v_on_time, width=14)
+            self.e_on = ttk.Entry(card, textvariable=self.v_on_time, width=17)
             self.e_on.grid(row=1, column=1, sticky="w", pady=u(4))
             label("Offset (from start)", 2)
-            self.e_off = ttk.Entry(card, textvariable=self.v_off_time, width=14)
+            self.e_off = ttk.Entry(card, textvariable=self.v_off_time, width=17)
             self.e_off.grid(row=2, column=1, sticky="w", pady=u(4))
             hint = "H:MM:SS.sss from the start. Leave Offset and Duration empty for a single time point."
         label("Duration (s)", 3)
         self.e_dur = ttk.Entry(card, textvariable=self.v_dur, width=14)
         self.e_dur.grid(row=3, column=1, sticky="w", pady=u(4))
+        if self.doc.display_digits == 6:
+            hint = hint.replace("SS.sss", "SS.ssssss")
         ttk.Label(card, text=hint, style="CardHint.TLabel").grid(
             row=4, column=1, columnspan=3, sticky="w", pady=(u(4), 0))
         self.l_err = ttk.Label(card, text="", style="CardError.TLabel")
@@ -174,7 +181,8 @@ class AnnotationDialog(tk.Toplevel):
             return []
         first = self.doc.start.date()
         span = start_of_day_seconds(self.doc) + self.doc.length
-        n = max(1, math.ceil(float(span) / 86400))
+        scale = 10 ** self.doc.display_digits
+        n = max(1, int((span * scale).to_integral_value()) // (86400 * scale) + 1)
         return [f"Day {i + 1} · {(first + timedelta(days=i)).isoformat()}" for i in range(n)]
 
     def _set_point(self, sec: Decimal, v_day: tk.StringVar, v_time: tk.StringVar) -> None:
@@ -183,10 +191,10 @@ class AnnotationDialog(tk.Toplevel):
             day, clock = text.split("  ")
             idx = int(day.split()[1]) - 1
             days = self._days()
-            v_day.set(days[min(idx, len(days) - 1)])
+            v_day.set(days[max(0, min(idx, len(days) - 1))])
             v_time.set(clock)
         else:
-            v_time.set(fmt_elapsed(sec))
+            v_time.set(fmt_elapsed(sec, self.doc.display_digits))
 
     def _get_point(self, v_day: tk.StringVar, v_time: tk.StringVar) -> Decimal | None:
         text = v_time.get().strip()
@@ -236,6 +244,8 @@ class AnnotationDialog(tk.Toplevel):
             on = self._get_point(self.v_on_day, self.v_on_time)
             text = self.v_dur.get().strip()
             dur = Decimal(text) if text else None
+            if dur is not None and (not dur.is_finite() or abs(dur.adjusted()) > 24):
+                return
         except (ValueError, InvalidOperation, IndexError):
             return
         self._linking = True
@@ -261,7 +271,8 @@ class AnnotationDialog(tk.Toplevel):
                 orig = (self.initial.onset, self.initial.duration)
                 if self._fields() == self._initial_fields:
                     on, dur = orig           # times untouched: keep them exactly
-            ann = Annotation(on, dur, text, orig_times=orig)
+            record = (self.initial.original_record if orig and orig[0] == on else None)
+            ann = Annotation(on, dur, text, orig_times=orig, original_record=record)
             self.doc.validate(ann)
         except AnnotationError as e:      # checked first: it is also a ValueError
             self.l_err.configure(text=str(e))
@@ -288,6 +299,8 @@ class AnnotationEditor(tk.Toplevel):
         self.rows: dict[str, Annotation] = {}
         self.queue: queue.Queue = queue.Queue()
         self.saving = False
+        self._filter_job = self._page_job = None
+        self._values = {}
 
         frame = ttk.Frame(self, padding=(u(12), u(10), u(12), u(4)))
         frame.grid(sticky="nsew")
@@ -301,7 +314,11 @@ class AnnotationEditor(tk.Toplevel):
         head.grid(row=0, column=0, sticky="ew", pady=(0, u(10)))
         head.columnconfigure(1, weight=1)
         ttk.Label(head, text="Annotations", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        info = [doc.path.name]
+        rates = doc.sample_rates
+        frequency = (f"{rates[0]:f} Hz" if len(rates) == 1 else
+                     f"{rates[0]:f}–{rates[-1]:f} Hz")
+        channels = doc.header.ns - len(doc.header.annotation_signals)
+        info = [doc.path.name, f"{channels} ch", frequency]
         if doc.start is not None:
             info.append(f"starts {doc.start:%Y-%m-%d %H:%M:%S}")
         info.append(f"{fmt_elapsed(doc.length).split('.')[0]} long")
@@ -326,6 +343,8 @@ class AnnotationEditor(tk.Toplevel):
         self.tree = ttk.Treeview(card, columns=COLUMNS, show="headings",
                                  selectmode="extended", height=14)
         widths = {"clock": 170, "elapsed": 120, "duration": 90, "text": 360}
+        if doc.display_digits == 6:
+            widths.update(clock=205, elapsed=153, text=292)
         for c in COLUMNS:
             self.tree.heading(c, text=HEADINGS[c], command=lambda c=c: self._sort_by(c),
                               anchor="w" if c in ("text", "clock") else "e")
@@ -380,7 +399,7 @@ class AnnotationEditor(tk.Toplevel):
         self.b_save.grid(row=0, column=3)
         Tooltip(self.b_revert, "Discard all unsaved changes")
 
-        self.v_filter.trace_add("write", lambda *_: self._refresh())
+        self.v_filter.trace_add("write", lambda *_: self._filter_changed())
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.minsize(u(780), u(520))
         self.geometry(f"{u(860)}x{u(620)}")
@@ -402,7 +421,19 @@ class AnnotationEditor(tk.Toplevel):
             return (Decimal(-1) if a.duration is None else a.duration, a.onset)
         return (a.onset, a.text.lower())
 
+    def _filter_changed(self):
+        if self._filter_job:
+            self.after_cancel(self._filter_job)
+            self._filter_job = None
+        if len(self.work) < 500:
+            self._refresh()
+        else:
+            self._filter_job = self.after(150, self._refresh)
+            self._update_state()
+
     def _sort_by(self, col: str) -> None:
+        if self.saving:
+            return
         if self.sort_col == col or (col == "clock" and self.sort_col == "elapsed") \
                 or (col == "elapsed" and self.sort_col == "clock"):
             self.sort_rev = not self.sort_rev
@@ -412,18 +443,34 @@ class AnnotationEditor(tk.Toplevel):
         self._refresh()
 
     def _refresh(self, keep_selection: set[int] | None = None) -> None:
+        for job in (self._filter_job, self._page_job):
+            if job:
+                self.after_cancel(job)
+        self._filter_job = self._page_job = None
         q = self.v_filter.get().strip().lower()
         shown = [a for a in self.work if q in a.text.lower()] if q else list(self.work)
         shown.sort(key=self._key, reverse=self.sort_rev)
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
-        for a in shown:
-            iid = self.tree.insert("", "end", values=(
-                fmt_clock(self.doc, a.onset), fmt_elapsed(a.onset), fmt_duration(a.duration),
-                a.text))
-            self.rows[iid] = a
-            if keep_selection and id(a) in keep_selection:
-                self.tree.selection_add(iid)
+        def page(start=0):
+            self._page_job = None
+            for a in shown[start:start + 400]:
+                key = (a.onset, a.duration)
+                values = self._values.get(key)
+                if values is None:
+                    values = (fmt_clock(self.doc, a.onset), fmt_elapsed(a.onset, self.doc.display_digits),
+                              fmt_duration(a.duration))
+                    if len(self._values) < 50000:
+                        self._values[key] = values
+                iid = self.tree.insert("", "end", values=(*values, a.text))
+                self.rows[iid] = a
+                if keep_selection and id(a) in keep_selection:
+                    self.tree.selection_add(iid)
+            if start + 400 < len(shown):
+                self._page_job = self.after(1, page, start + 400)
+            self._update_state()
+
+        page()
         for c in COLUMNS:
             arrow = ""
             active = self.sort_col == c or (c == "clock" and self.sort_col == "elapsed")
@@ -446,6 +493,9 @@ class AnnotationEditor(tk.Toplevel):
         busy = self.saving
         for b in (self.b_add, self.b_all, self.b_export, self.e_filter):
             b.state(["disabled"] if busy else ["!disabled"])
+        if self._filter_job or self._page_job:
+            self.b_all.state(["disabled"])
+            busy = True
         self.b_edit.state(["!disabled"] if n_sel == 1 and not busy else ["disabled"])
         self.b_delete.state(["!disabled"] if n_sel and not busy else ["disabled"])
         self.b_save.state(["!disabled"] if self.dirty and not busy else ["disabled"])
@@ -478,6 +528,8 @@ class AnnotationEditor(tk.Toplevel):
             self._refresh(keep_selection={id(dlg.result)})
 
     def _edit(self) -> None:
+        if self.saving or self._filter_job or self._page_job:
+            return
         sel = self._selected()
         if len(sel) != 1:
             return
@@ -503,6 +555,8 @@ class AnnotationEditor(tk.Toplevel):
         self._refresh()
 
     def _select_all(self) -> None:
+        if self.saving or self._filter_job or self._page_job:
+            return
         self.tree.selection_set(self.tree.get_children())
 
     def _revert(self) -> None:
@@ -512,10 +566,10 @@ class AnnotationEditor(tk.Toplevel):
         self._reload()
 
     def _reload(self) -> None:
-        self.doc = AnnotationDoc.load(self.doc.path)
-        self.work = list(self.doc.annotations)
-        self.dirty = bool(self.doc.unreadable_records)
-        self._refresh()
+        if self.saving:
+            return
+        path = self.doc.path
+        self._background("Reloading…", "reload", lambda: AnnotationDoc.load(path))
 
     def _export(self) -> None:
         name = filedialog.asksaveasfilename(
@@ -527,13 +581,29 @@ class AnnotationEditor(tk.Toplevel):
             return
         rows = sorted(self.work, key=lambda a: a.onset)
         try:
-            with open(name, "w", newline="", encoding="utf-8-sig") as f:
+            dst = Path(name)
+            if (dst.suffix.lower() != ".csv" or dst.is_symlink()
+                    or dst.resolve() == self.doc.path.resolve()
+                    or (dst.exists() and dst.samefile(self.doc.path))):
+                raise OSError("Choose a separate CSV file, away from the recording.")
+            prior = dst.stat() if dst.exists() else None
+            with storage.temporary_sibling(dst) as (tmp, raw):
+                f = io.TextIOWrapper(raw, newline="", encoding="utf-8-sig")
                 w = csv.writer(f)
                 w.writerow(["clock_time", "seconds_from_start", "duration_s", "annotation"])
                 for a in rows:
                     w.writerow([fmt_clock(self.doc, a.onset).replace("  ", " "), f"{a.onset:f}",
                                 "" if a.duration is None else f"{a.duration:f}", a.text])
-        except OSError as e:
+                f.flush()
+                storage.sync(raw)
+                f.close()
+                if prior is None:
+                    storage.publish_copy(tmp, dst)
+                elif os.path.samestat(prior, dst.lstat()) and not dst.samefile(self.doc.path):
+                    os.replace(tmp, dst)
+                else:
+                    raise OSError("Export destination changed. Select another file.")
+        except (OSError, ValueError) as e:
             self.l_status.configure(text="Not exported")
             messagebox.showerror(APP_NAME, f"The annotations could not be exported:\n\n{e}",
                                  parent=self)
@@ -543,39 +613,43 @@ class AnnotationEditor(tk.Toplevel):
     def _save(self) -> None:
         if not self.dirty or self.saving:
             return
-        mode, _ = self.doc.plan(self.work)
-        if mode == "rewrite":
-            size_mb = self.doc.path.stat().st_size / 1e6
-            ok = messagebox.askyesno(
-                APP_NAME,
-                ("This file needs a larger (or new) annotation channel, so the whole file "
-                 f"({size_mb:,.0f} MB) will be rewritten. The original is replaced only "
-                 "after the new file has been checked.\n\nSave?"),
-                icon="warning", parent=self)
-        else:
-            extra = ("\n\nUnreadable annotation data will be removed."
-                     if self.doc.unreadable_records else "")
-            ok = messagebox.askyesno(
-                APP_NAME, f"Save the annotation changes to {self.doc.path.name}?\n\n"
-                "Only the annotations change; signal data is not touched." + extra,
-                parent=self)
-        if not ok:
-            return
+        doc, work = self.doc, tuple(self.work)
+
+        def confirm(mode):
+            # Worker holds an immutable snapshot and one plan while Tk asks.
+            reply = queue.Queue(maxsize=1)
+            self.queue.put(("confirm", (mode, reply)))
+            return reply.get()
+
+        self._background("Checking edits…", "ok", lambda: doc.save(work, confirm=confirm))
+
+    def _background(self, message, kind, action):
         self.saving = True
         self._update_state()
         self.spinner.grid(row=0, column=0, padx=(0, self.theme.u(10)))
         self.spinner.start()
-        self.l_status.configure(text="Saving…" if mode == "in-place" else "Rewriting the file…")
-        work = list(self.work)
+        self.l_status.configure(text=message)
 
         def run():
             try:
-                done = self.doc.save(work)
-                self.queue.put(("ok", done))
+                self.queue.put((kind, action()))
             except Exception as e:
-                self.queue.put(("error", str(e)))
+                self.queue.put(("error", (kind, str(e))))
         threading.Thread(target=run, daemon=True).start()
         self.after(50, self._poll)
+
+    def _confirm(self, mode):
+        extra = ("\n\nUnreadable annotation data will be removed."
+                 if self.doc.unreadable_records else "")
+        if mode == "rewrite":
+            size_mb = self.doc.header.file_size / 1e6
+            prompt = (f"The entire recording ({size_mb:,.0f} MB) needs a new or larger "
+                      "annotation channel. Save a verified replacement in this folder?")
+        else:
+            prompt = (f"Save the edits to {self.doc.path.name}?\n\n"
+                      "Only the changed annotation blocks will be written and checked.")
+        return messagebox.askyesno(APP_NAME, prompt + extra, icon="warning",
+                                   default="no", parent=self)
 
     def _poll(self) -> None:
         try:
@@ -583,22 +657,40 @@ class AnnotationEditor(tk.Toplevel):
         except queue.Empty:
             self.after(50, self._poll)
             return
+        if kind == "confirm":
+            mode, reply = value
+            accepted = False
+            try:
+                accepted = self._confirm(mode)
+            finally:
+                reply.put(accepted)
+            self.l_status.configure(text="Rewriting…" if mode == "rewrite" else "Saving…")
+            self.after(50, self._poll)
+            return
         self.saving = False
         self.spinner.stop()
         self.spinner.grid_remove()
+        if kind == "error":
+            task, error = value
+            self._update_state()
+            verb = "reloaded" if task == "reload" else "saved"
+            self.l_status.configure(text=f"Not {verb}")
+            messagebox.showerror(APP_NAME, f"The annotations could not be {verb}.\n\n{error}",
+                                 parent=self)
+            return
+        if value == "cancelled":
+            self._update_state()
+            return
+        if kind == "reload":
+            self.doc = value
+            self._values.clear()
+        self.work = list(self.doc.annotations)
+        self.dirty = bool(self.doc.unreadable_records)
+        self._refresh()
         if kind == "ok":
-            # the document was updated in memory by the save: no need to re-read the file
-            self.work = list(self.doc.annotations)
-            self.dirty = bool(self.doc.unreadable_records)
-            self._refresh()
             self.l_status.configure(text="Saved" + (" (file rewritten)" if value == "rewrite" else ""))
             if self.on_saved:
                 self.on_saved()
-        else:
-            self._update_state()
-            self.l_status.configure(text="Not saved")
-            messagebox.showerror(APP_NAME, f"The annotations could not be saved:\n\n{value}",
-                                 parent=self)
 
     def _close(self) -> None:
         if self.saving:

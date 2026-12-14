@@ -13,11 +13,12 @@ tk = pytest.importorskip("tkinter")
 def root():
     """One Tk window for all window tests, as in the real app (one root per
     process). Only a missing display (Linux CI) is a reason to skip."""
+    import os
     import sys
     try:
         r = tk.Tk()
     except tk.TclError as e:
-        if sys.platform == "win32":
+        if sys.platform == "win32" or os.environ.get("GITHUB_ACTIONS"):
             raise
         pytest.skip(f"no display ({e})")
     yield r
@@ -111,8 +112,9 @@ def test_rejected_drop_does_not_lose_the_scan(app, tmp_path):
 
 
 def test_run_and_cancel(app, tmp_path, monkeypatch):
-    from conftest import make_edf
     from tkinter import messagebox
+
+    from conftest import make_edf
     for i in range(6):
         make_edf(tmp_path / f"n{i}.edf")
     select(app, tmp_path)
@@ -136,8 +138,10 @@ def test_run_and_cancel(app, tmp_path, monkeypatch):
 
 
 def test_failure_after_writing_is_flagged_in_summary(app, tmp_path, monkeypatch):
-    from conftest import make_edf
     from tkinter import messagebox
+
+    from conftest import make_edf
+
     from edf_deid import core
     make_edf(tmp_path / "a.edf")
     select(app, tmp_path)
@@ -171,6 +175,7 @@ def save_and_wait(app, ed, monkeypatch):
 
 def test_editor_bulk_delete_and_save(app, tmp_path, monkeypatch):
     from conftest import make_edf
+
     from edf_deid.annotations import AnnotationDoc
     p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=20,
                  annotations=[(i + 0.5, "Spike detected") for i in range(10)] +
@@ -190,7 +195,9 @@ def test_editor_bulk_delete_and_save(app, tmp_path, monkeypatch):
 
 def test_editor_add_seizure_with_offset(app, tmp_path, monkeypatch):
     from decimal import Decimal
+
     from conftest import make_edf
+
     from edf_deid.annot_gui import AnnotationDialog
     from edf_deid.annotations import AnnotationDoc
     p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=120,
@@ -214,6 +221,7 @@ def test_editor_add_seizure_with_offset(app, tmp_path, monkeypatch):
 
 def test_editor_rejects_offset_before_onset(app, tmp_path):
     from conftest import make_edf
+
     from edf_deid.annot_gui import AnnotationDialog
     p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=60)
     ed = open_editor(app, p)
@@ -228,6 +236,7 @@ def test_editor_rejects_offset_before_onset(app, tmp_path):
 
 def test_editor_unreadable_data_message_and_cleanup(app, tmp_path, monkeypatch):
     from conftest import make_edf
+
     from edf_deid import core
     from edf_deid.annotations import AnnotationDoc
     p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(1, "Seizure")])
@@ -256,6 +265,7 @@ def test_closing_editor_allows_cleaning_again(app, tmp_path):
 
 def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
     from conftest import make_edf
+
     from edf_deid import annotations
     p = make_edf(tmp_path / "a.edf", edfplus=True)
     import threading
@@ -278,8 +288,9 @@ def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
 
 
 def test_close_app_asks_about_unsaved_annotations(app, tmp_path, monkeypatch):
-    from conftest import make_edf
     from tkinter import messagebox
+
+    from conftest import make_edf
     p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(1, "Spike")])
     ed = open_editor(app, p)
     ed.work = []
@@ -301,8 +312,9 @@ def test_close_app_asks_about_unsaved_annotations(app, tmp_path, monkeypatch):
 
 
 def test_export_error_is_reported(app, tmp_path, monkeypatch):
-    from conftest import make_edf
     from tkinter import filedialog, messagebox
+
+    from conftest import make_edf
     p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(1, "Spike")])
     ed = open_editor(app, p)
     shown = []
@@ -318,7 +330,9 @@ def test_export_error_is_reported(app, tmp_path, monkeypatch):
 
 def test_offset_after_midnight_moves_to_next_day(app, tmp_path):
     from decimal import Decimal
+
     from conftest import make_edf
+
     from edf_deid.annot_gui import AnnotationDialog
     p = make_edf(tmp_path / "a.edf", edfplus=True, n_records=600,
                  startdate="05.03.19", starttime="23.55.00")
@@ -334,7 +348,9 @@ def test_offset_after_midnight_moves_to_next_day(app, tmp_path):
 
 def test_text_only_edit_keeps_exact_times(app, tmp_path):
     from decimal import Decimal
+
     from conftest import make_edf
+
     from edf_deid.annot_gui import AnnotationDialog
     p = make_edf(tmp_path / "a.edf", edfplus=True, annotations=[(2.123456, "Seizure Dr X")])
     ed = open_editor(app, p)
@@ -343,3 +359,52 @@ def test_text_only_edit_keeps_exact_times(app, tmp_path):
     dlg.v_text.set("Seizure")
     dlg._ok()
     assert dlg.result.onset == Decimal("2.123456")   # not rounded to 2.123
+
+
+def test_selection_invalidated_during_debounce(app, tmp_path, edf_factory):
+    p = edf_factory()
+    before = p.read_bytes()
+    select(app, tmp_path)
+    app.v_folder.set(str(tmp_path / "new"))
+    assert app.summary is None and app.b_run.instate(["disabled"])
+    app._start()
+    assert app.worker is None and p.read_bytes() == before
+
+
+def test_files_added_after_scan_are_not_selected(app, tmp_path, edf_factory):
+    first = edf_factory()
+    select(app, tmp_path)
+    late = edf_factory("later.edf")
+    before = late.read_bytes()
+    app._start()
+    assert pump(app, lambda: app.worker is None)
+    assert late.read_bytes() == before and first.read_bytes() != before
+
+
+def test_reload_error_keeps_pending_edits(app, edf_factory, monkeypatch):
+    from edf_deid.annotations import AnnotationDoc
+    p = edf_factory(edfplus=True, annotations=[(1, "A")])
+    editor = open_editor(app, p)
+    editor.dirty = True
+    old = editor.work
+
+    def fail(cls, path):
+        raise OSError("read failure")
+
+    monkeypatch.setattr(AnnotationDoc, "load", classmethod(fail))
+    editor._revert()
+    assert pump(app, lambda: not editor.saving)
+    assert editor.dirty and editor.work is old
+
+
+def test_cancel_worker_plan_never_writes(app, edf_factory, monkeypatch):
+    from tkinter import messagebox
+    p = edf_factory(edfplus=True, annotations=[(1, "A")])
+    before = p.read_bytes()
+    ed = open_editor(app, p)
+    ed.work = []
+    ed.dirty = True
+    monkeypatch.setattr(messagebox, "askyesno", lambda *args, **kwargs: False)
+    ed._save()
+    assert pump(app, lambda: not ed.saving)
+    assert p.read_bytes() == before and ed.dirty

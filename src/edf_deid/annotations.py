@@ -20,18 +20,35 @@ Unchanged annotations keep their exact original bytes.
 
 from __future__ import annotations
 
+import hashlib
 import os
-import zlib
+import stat
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from pathlib import Path
 
-from . import core
-from .core import (EDFFormatError, EDFHeader, FIXED_HEADER, MONTHS, PATIENT, RECORDING,
-                   RESERVED, HEADER_BYTES, N_RECORDS, N_SIGNALS, _fit, read_header)
+from . import core, storage
+from .core import (
+    FIXED_HEADER,
+    HEADER_BYTES,
+    MONTHS,
+    N_RECORDS,
+    N_SIGNALS,
+    PATIENT,
+    RECORDING,
+    RESERVED,
+    EDFFormatError,
+    EDFHeader,
+    _fit,
+    read_header,
+)
+from .timing import Timeline, duration_of, timekeeper
+from .timing import valid_number as _valid_number
 
 SIG_FIELDS = (16, 80, 8, 8, 8, 8, 8, 80, 8, 32)   # per-channel header field widths
 SPR_FIELD = 8                                       # index of 'samples per record'
@@ -48,8 +65,10 @@ class AnnotationError(ValueError):
 
 def fmt_seconds(d: Decimal, signed: bool) -> bytes:
     """'+12.5' / '12.5' : no exponent, fraction only when needed."""
+    if not d.is_finite() or abs(d.adjusted()) > 24:
+        raise AnnotationError("Invalid annotation time")
     neg = d < 0
-    text = f"{abs(d):f}"
+    text = f"{d.copy_abs():f}"
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     text = text or "0"
@@ -75,7 +94,7 @@ def clean_text(text: str) -> str:
 
 # --- data model ---------------------------------------------------------------
 
-@dataclass
+@dataclass(slots=True)
 class TAL:
     onset: bytes
     duration: bytes | None
@@ -87,7 +106,7 @@ class TAL:
         return stamp + b"\x14" + b"".join(t + b"\x14" for t in self.texts) + b"\x00"
 
 
-@dataclass
+@dataclass(slots=True)
 class Block:
     record: int
     channel: int          # 0 = first annotation channel of the record
@@ -107,7 +126,7 @@ class Block:
         return sum(len(t.to_bytes()) for t in self.tals)
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class Annotation:
     onset: Decimal                 # seconds from the start of the file
     duration: Decimal | None
@@ -118,6 +137,8 @@ class Annotation:
     # annotations just past the end of the file, and those must stay editable)
     orig_times: tuple | None = field(default=None, compare=False)
 
+    original_record: int | None = field(default=None, compare=False)
+
     def tal(self) -> TAL:
         return TAL(fmt_seconds(self.onset, True),
                    None if self.duration is None else fmt_seconds(self.duration, False),
@@ -126,16 +147,6 @@ class Annotation:
     def signature(self) -> tuple:
         dur = None if self.duration is None else self.duration.normalize()
         return (self.onset.normalize(), dur, self.text)
-
-
-def _valid_number(raw: bytes, signed: bool) -> bool:
-    if not raw or any(c not in b"+-.0123456789" for c in raw):
-        return False
-    try:
-        Decimal(raw.decode("ascii"))
-    except InvalidOperation:
-        return False
-    return (raw[:1] in (b"+", b"-")) if signed else (raw[:1] not in (b"+", b"-"))
 
 
 def parse_block(raw: bytes) -> tuple[list[TAL], bool]:
@@ -152,123 +163,236 @@ def parse_block(raw: bytes) -> tuple[list[TAL], bool]:
         parts = raw[pos:end].split(b"\x14")
         stamp = parts[0].split(b"\x15")
         dur = stamp[1] if len(stamp) > 1 and stamp[1] else None
-        if (len(parts) < 2 or len(stamp) > 2 or not _valid_number(stamp[0], True)
+        if (len(parts) < 3 or parts[-1] or len(stamp) > 2
+                or (len(stamp) == 2 and not stamp[1]) or not _valid_number(stamp[0], True)
+                or any(b"\x15" in text for text in parts[1:])
                 or (dur is not None and not _valid_number(dur, False))):
             return tals, True
         pos = end + 1
-        texts = parts[1:-1] if parts[-1] == b"" else parts[1:]
+        texts = parts[1:-1]
         tals.append(TAL(stamp[0], dur, texts))
     # anything other than padding after the last entry is unreadable too
     return tals, any(raw[pos:])
 
 
-# --- document -----------------------------------------------------------------
+class _Starts(Sequence):
+    """O(1) storage for continuous timing, including millions of short records."""
+    def __init__(self, count, phase, duration):
+        self.count, self.phase, self.duration = count, phase, duration
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(self.count))]
+        if i < 0:
+            i += self.count
+        if not 0 <= i < self.count:
+            raise IndexError(i)
+        return self.phase + i * self.duration
+
+    def __eq__(self, other):
+        if isinstance(other, _Starts):
+            return (self.count, self.phase, self.duration) == (
+                other.count, other.phase, other.duration)
+        return len(self) == len(other) and all(a == b for a, b in zip(self, other))
+
+
+class _Blocks(Sequence):
+    """Compact index. Most records only need their original onset spelling."""
+    def __init__(self, header):
+        self.h = header
+        self.entries = []
+        self.damaged = set()
+        self.width = len(header.annotation_ranges)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        entry = self.entries[i]
+        if isinstance(entry, Block):
+            return entry
+        if i < 0:
+            i += len(self)
+        record, channel = divmod(i, self.width)
+        pos, size = self.h.annotation_ranges[channel]
+        off = self.h.header_bytes + record * self.h.record_size + pos
+        tals = [] if entry is None else [TAL(entry, None, [b""], True)]
+        b = Block(record, channel, off, size, b"", tals)
+        b.raw = b.to_bytes()
+        return b
+
+    def store(self, i, b):
+        entry = b
+        if b.unreadable:
+            self.damaged.add(i)
+        else:
+            self.damaged.discard(i)
+            if not b.tals:
+                entry = None
+            elif len(b.tals) == 1 and b.tals[0].timekeeping and b.tals[0].texts == [b""]:
+                entry = b.tals[0].onset
+        if i == len(self.entries):
+            self.entries.append(entry)
+        else:
+            self.entries[i] = entry
+
+    def capacity(self, i):
+        entry = self.entries[i]
+        if isinstance(entry, Block):
+            return entry.size - entry.used()
+        size = self.h.annotation_ranges[i % self.width][1]
+        return size if entry is None else size - len(entry) - 3
+
+
+def _entries(bi, block):
+    for ti, t in enumerate(block.tals):
+        first = int(t.timekeeping)
+        if len(t.texts) <= first:
+            continue
+        onset = _num(t.onset)
+        dur = None if t.duration is None else _num(t.duration)
+        for xi in range(first, len(t.texts)):
+            yield Annotation(onset, dur, t.texts[xi].decode("utf-8", "replace"),
+                             (bi, ti, xi), original_record=block.record)
+
+
+def _read_ranges(h, f, digest, *, out=None, replacements=None):
+    """Hash contiguous spans once. Optionally replace annotation ranges as we go."""
+    pos = h.header_bytes
+    f.seek(pos)
+
+    def signals(end):
+        nonlocal pos
+        while pos < end:
+            chunk = storage.read_exact(f, min(end - pos, core.CHUNK_BYTES))
+            digest.update(chunk)
+            if out is not None:
+                storage.write_exact(out, chunk)
+            pos += len(chunk)
+
+    for r in range(h.complete_records):
+        base = h.header_bytes + r * h.record_size
+        for channel, (start, size) in enumerate(h.annotation_ranges):
+            signals(base + start)
+            raw = storage.read_exact(f, size)
+            pos += size
+            if out is not None:
+                storage.write_exact(out, replacements(r) if channel == 0 else bytes(size))
+            yield base + start, channel == 0, raw
+        if out is not None and not h.annotation_ranges:
+            signals(base + h.record_size)
+            storage.write_exact(out, replacements(r))
+    signals(h.file_size)
+
 
 @dataclass
 class AnnotationDoc:
     path: Path
     header: EDFHeader
-    blocks: list[Block] = field(default_factory=list)
-    record_starts: list[Decimal] = field(default_factory=list)
+    blocks: Sequence[Block] = field(default_factory=list)
+    record_starts: Sequence[Decimal] = field(default_factory=list)
     annotations: list[Annotation] = field(default_factory=list)
     record_duration: Decimal = Decimal(0)
-    in_place_ok: bool = True        # False: saving needs a rewrite (no channel / no stamps)
-    note: str = ""                  # why a rewrite is needed, for the UI
-    unreadable_records: int = 0     # records whose annotation data couldn't be read
+    in_place_ok: bool = True
+    note: str = ""
+    unreadable_records: int = 0
 
-    # ---- loading
     @classmethod
-    def load(cls, path: str | os.PathLike) -> "AnnotationDoc":
+    def load(cls, path: str | os.PathLike, *, _signal_hash=None) -> "AnnotationDoc":
         h = read_header(path)
+        h.validate_layout()
+        if h.ns == len(h.annotation_signals):
+            raise EDFFormatError("Event-only files require defining events and cannot be edited.")
         doc = cls(Path(path), h)
-        try:
-            doc.record_duration = Decimal(h.raw[core.RECORD_DURATION].decode("ascii").strip())
-        except InvalidOperation:
-            raise EDFFormatError("record duration is not a number") from None
+        doc.record_duration = duration_of(h.raw[core.RECORD_DURATION])
         if not h.annotation_signals:
             doc.in_place_ok = False
             doc.note = "This file has no annotation channel."
-            doc.record_starts = [doc.record_duration * r for r in range(h.complete_records)]
+            doc.record_starts = _Starts(h.complete_records, Decimal(0), doc.record_duration)
             return doc
-        blocks: list[Block] = []
-        group: list = []
-        for span in core._annotation_spans(h):
-            blocks.append(None)        # placeholder, filled below
-            group.append((len(blocks) - 1, span))
+        interrupted = h.raw[RESERVED].startswith(b"EDF+D")
+        timeline = Timeline(doc.record_duration, interrupted)
+        missing, gaps = [], []
+        blocks = doc.blocks = _Blocks(h)
         with open(h.path, "rb") as f:
-            # read in large chunks, like the cleaner (few requests on network drives)
-            i = 0
-            while i < len(group):
-                start = group[i][1][0]
-                j = i
-                while j < len(group) and group[j][1][0] + group[j][1][1] - start <= core.CHUNK_BYTES:
-                    j += 1
-                j = max(j, i + 1)
-                f.seek(start)
-                buf = f.read(group[j - 1][1][0] + group[j - 1][1][1] - start)
-                for idx, (off, length, first, cut) in group[i:j]:
-                    raw = buf[off - start: off - start + length]
-                    rec = (off - h.header_bytes) // h.record_size
-                    ch = 0 if first else 1
-                    blocks[idx] = Block(rec, ch, off, length, raw, [])
-                i = j
-        doc.blocks = blocks
-        doc._parse_blocks()
-        return doc
-
-    def _parse_blocks(self) -> None:
-        """Build time stamps and the annotation list from the blocks' raw bytes
-        (in memory: used after loading and after an in-place save)."""
-        doc, h, blocks = self, self.header, self.blocks
-        doc.annotations = []
-        starts: dict[int, Decimal] = {}
-        missing: list[Block] = []
-        for b in blocks:
-            b.tals, b.unreadable = parse_block(b.raw)
-            if b.channel == 0:
-                if b.tals and b.tals[0].texts[:1] == [b""]:
-                    b.tals[0].timekeeping = True
-                    starts[b.record] = _num(b.tals[0].onset)
-                else:
-                    missing.append(b)
-        n_rec = max((b.record for b in blocks), default=-1) + 1
-        if missing and not h.is_edfplus:
-            # annotation channel without the EDF+ marker and without time stamps:
-            # saving converts it to proper EDF+ by rewriting the file
-            doc.in_place_ok = False
-            doc.note = "The annotation channel has no time stamps."
-        elif missing and h.raw[RESERVED].startswith(b"EDF+D"):
-            # interrupted recording: record times can't be reconstructed safely
-            raise EDFFormatError("this interrupted (EDF+D) recording has damaged time "
-                                 "stamps, so its annotations can't be edited safely")
-        elif missing:
-            # continuous EDF+C: record r starts at r x record duration, so a damaged
-            # time stamp can be rebuilt exactly
-            for b in missing:
-                stamp = fmt_seconds(doc.record_duration * b.record, True)
-                # readable entries after a damaged stamp can't be trusted either
-                b.tals = [TAL(stamp, None, [b""], True)]
-                b.unreadable = True
-                starts[b.record] = doc.record_duration * b.record
-        doc.unreadable_records = len({b.record for b in blocks if b.unreadable})
-        if len(starts) == n_rec:
-            doc.record_starts = [starts[r] for r in range(n_rec)]
+            h.revision.check(h.path, f, header_length=h.header_bytes)
+            source = (core.annotation_blocks(h, f) if _signal_hash is None
+                      else _read_ranges(h, f, _signal_hash))
+            for bi, (off, first, raw) in enumerate(source):
+                record, channel = divmod(bi, blocks.width)
+                # A timing-only record is the common case on long EEGs. Skip all
+                # TAL object allocation when the exact canonical block matches.
+                if first:
+                    physical = raw.rstrip(b"\x00")
+                    if (len(physical) < len(raw) and physical.endswith(b"\x14\x14")
+                            and _valid_number(physical[:-2], True)):
+                        stamp = physical[:-2]
+                        onset = _num(stamp)
+                        timeline.add(record, onset)
+                        if interrupted:
+                            gaps.append(onset)
+                        blocks.entries.append(stamp)
+                        continue
+                tals, broken = parse_block(raw)
+                b = Block(record, channel, off, len(raw), raw, tals, broken)
+                if first:
+                    if tals and tals[0].texts[:1] == [b""] and tals[0].duration is None:
+                        onset = _num(timekeeper(raw))
+                        timeline.add(record, onset)
+                        tals[0].timekeeping = True
+                        if interrupted:
+                            gaps.append(onset)
+                    elif interrupted:
+                        raise EDFFormatError("Damaged time stamps in interrupted EDF+D recording")
+                    else:
+                        missing.append(bi)
+                        b.unreadable = True
+                blocks.store(bi, b)
+                doc.annotations.extend(_entries(bi, b))
+            h.revision.check(h.path, f)
+        if interrupted:
+            doc.record_starts = gaps
         else:
-            doc.record_starts = [doc.record_duration * r for r in range(n_rec)]
-        for bi, b in enumerate(blocks):
-            for ti, t in enumerate(b.tals):
-                onset = _num(t.onset)
-                dur = None if t.duration is None else _num(t.duration)
-                for xi, txt in enumerate(t.texts):
-                    if t.timekeeping and xi == 0:
-                        continue                       # the empty time-keeping entry
-                    doc.annotations.append(Annotation(
-                        onset, dur, txt.decode("utf-8", "replace"), (bi, ti, xi)))
+            if missing and not h.is_edfplus:
+                doc.in_place_ok = False
+                doc.note = "The annotation channel has no time stamps."
+            elif timeline.phase is None:
+                raise EDFFormatError("Cannot infer the fractional start without a valid time stamp")
+            doc.record_starts = _Starts(h.complete_records, timeline.phase or Decimal(0),
+                                        doc.record_duration)
+            if doc.in_place_ok:
+                for bi in missing:
+                    b = blocks[bi]
+                    stamp = fmt_seconds(doc.record_starts[b.record], True)
+                    # Preserve readable text when the leading stamp is absent.
+                    b.tals.insert(0, TAL(stamp, None, [b""], True))
+                if missing:
+                    # Inserting timekeepers shifted only the keys in repaired blocks.
+                    doc.annotations = [a for a in doc.annotations if a.key[0] not in blocks.damaged]
+                    for bi in sorted(blocks.damaged):
+                        doc.annotations.extend(_entries(bi, blocks[bi]))
+        doc.unreadable_records = len({i // blocks.width for i in blocks.damaged})
+        return doc
 
     # ---- info for the UI
     @property
     def start(self) -> datetime | None:
         return self.header.start
+
+    @cached_property
+    def sample_rates(self):
+        return tuple(sorted({Decimal(n) / self.record_duration
+                             for i, n in enumerate(self.header.samples_per_record)
+                             if i not in self.header.annotation_signals}))
+
+    @property
+    def display_digits(self):
+        return 6 if self.sample_rates[-1] > 1000 else 3
 
     @property
     def length(self) -> Decimal:
@@ -283,8 +407,10 @@ class AnnotationDoc:
         """Checks for a new or edited annotation (stored ones are not re-checked)."""
         if a.key is not None:
             return
-        if not a.text:
-            raise AnnotationError("Enter the annotation text.")
+        if not a.text.strip() or any(ord(c) < 32 and c not in "\t\n\r" for c in a.text):
+            raise AnnotationError("Enter annotation text without control characters.")
+        if not a.onset.is_finite() or (a.duration is not None and not a.duration.is_finite()):
+            raise AnnotationError("Enter a finite time.")
         if a.orig_times is not None and a.orig_times == (a.onset, a.duration):
             return                         # times unchanged: keep them as they were
         if a.onset < 0 or a.onset > self.length:
@@ -296,157 +422,213 @@ class AnnotationDoc:
 
     # ---- saving
     def plan(self, working: list[Annotation]) -> tuple[str, list[Block] | None]:
-        """('in-place', changed blocks) or ('rewrite', None)."""
+        """Copy only edited blocks. The original parsed document stays immutable."""
+        original = {a.key: a for a in self.annotations}
+        keep, new = set(), []
+        for a in working:
+            self.validate(a)
+            if a.key is None:
+                new.append(a)
+            elif a.key in keep or original.get(a.key) != a:
+                raise AnnotationError("Stale or duplicate annotation. Reload this recording.")
+            else:
+                keep.add(a.key)
         if not self.in_place_ok:
             return "rewrite", None
-        keep = {a.key for a in working if a.key is not None}
-        new = sorted((a for a in working if a.key is None), key=lambda a: a.onset)
-        blocks = [Block(b.record, b.channel, b.offset, b.size, b.raw,
-                        [TAL(t.onset, t.duration, list(t.texts), t.timekeeping) for t in b.tals],
-                        b.unreadable)
-                  for b in self.blocks]
-        # 1. drop deleted (or edited) texts
-        for bi, b in enumerate(blocks):
-            out = []
-            for ti, t in enumerate(b.tals):
-                texts = [x for xi, x in enumerate(t.texts)
-                         if (t.timekeeping and xi == 0) or (bi, ti, xi) in keep]
-                if texts or t.timekeeping:
-                    t.texts = texts
-                    out.append(t)
-            b.tals = out
-        # 2. place new annotations: covering record first, then nearest records
-        by_record: dict[int, list[int]] = {}
-        for bi, b in enumerate(blocks):
-            by_record.setdefault(b.record, []).append(bi)
-        free = {bi: b.size - b.used() for bi, b in enumerate(blocks)}
-        n_rec = len(self.record_starts)
-        for a in new:
+        changes = {}
+        width = self.blocks.width
+        dirty = self.blocks.damaged | {k[0] for k in original.keys() - keep}
+
+        def editable(i):
+            if i not in changes:
+                b = self.blocks[i]
+                out = []
+                for ti, t in enumerate(b.tals):
+                    texts = [x for xi, x in enumerate(t.texts)
+                             if (t.timekeeping and xi == 0) or (i, ti, xi) in keep]
+                    if texts:
+                        out.append(TAL(t.onset, t.duration, texts, t.timekeeping))
+                changes[i] = Block(b.record, b.channel, b.offset, b.size, b.raw, out)
+            return changes[i]
+
+        free = {}
+        for i in dirty:
+            b = editable(i)
+            free[i] = b.size - b.used()
+            if free[i] < 0:
+                return "rewrite", None
+
+        def candidates(a):
+            if a.original_record is not None:
+                yield a.original_record
+                return
+            home = max(0, bisect_right(self.record_starts, a.onset) - 1)
+            yield home
+            n = len(self.record_starts)
+            for step in range(1, max(home + 1, n - home)):
+                if home + step < n:
+                    yield home + step
+                if home >= step:
+                    yield home - step
+
+        largest = max(size for _, size in self.header.annotation_ranges)
+        for a in sorted(new, key=lambda a: a.onset):
             tal = a.tal()
             need = len(tal.to_bytes())
-            home = max(0, bisect_right(self.record_starts, a.onset) - 1)
-            placed = False
-            for step in range(n_rec):
-                for rec in ((home + step, home - step) if step else (home,)):
-                    if not 0 <= rec < n_rec:
-                        continue
-                    for bi in by_record.get(rec, []):
-                        if free[bi] >= need:
-                            blocks[bi].tals.append(tal)
-                            free[bi] -= need
-                            placed = True
-                            break
-                    if placed:
-                        break
-                if placed:
-                    break
-            if not placed:
+            if need > largest:
                 return "rewrite", None
-        changed = [b for b in blocks if b.to_bytes() != b.raw]
-        return "in-place", changed
+            for rec in candidates(a):
+                for bi in range(rec * width, rec * width + width):
+                    room = free[bi] if bi in free else self.blocks.capacity(bi)
+                    if room >= need:
+                        editable(bi).tals.append(tal)
+                        free[bi] = room - need
+                        break
+                else:
+                    continue
+                break
+            else:
+                return "rewrite", None
+        return "in-place", [b for _, b in sorted(changes.items()) if b.to_bytes() != b.raw]
 
-    def save(self, working: list[Annotation], progress=None) -> str:
-        """Write the working list to the file. Returns 'in-place' or 'rewrite'."""
-        for a in working:
-            self.validate(a)            # only new or edited ones are checked
-        mode, changed = self.plan(working)
-        expected = Counter(a.signature() for a in working)
-        if mode == "in-place":
-            writes = [(b.offset, b.to_bytes()) for b in changed]
-            if writes:
-                with open(self.path, "r+b") as f:
-                    for off, data in writes:
-                        f.seek(off)
-                        f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                # verify: read back exactly what was written (not the whole file)
-                with open(self.path, "rb") as f:
-                    for off, data in writes:
-                        f.seek(off)
-                        if f.read(len(data)) != data:
-                            raise AnnotationError("verification failed after saving: the "
-                                                  "bytes read back differ from what was written")
-            # update the document in memory instead of re-reading the file
-            index = {b.offset: i for i, b in enumerate(self.blocks)}
-            for off, data in writes:
-                self.blocks[index[off]].raw = data
-            self._parse_blocks()
-            if Counter(a.signature() for a in self.annotations) != expected \
-                    or self.unreadable_records:
-                raise AnnotationError("verification failed after saving: the annotations "
-                                      "read back differ from what was saved")
+    def save(self, working: list[Annotation], progress=None, *, confirm=None) -> str:
+        """Plan once on the worker. Optional GUI confirmation precedes every mutation."""
+        work = tuple(working)
+        mode, changed = self.plan(work)
+        if confirm is not None and not confirm(mode):
+            return "cancelled"
+        if mode == "rewrite":
+            self._rewrite(work, progress)
             return mode
-        self._rewrite(working, expected, progress)
+
+        h = self.header
+        writes, updated = [], {}
+        for b in changed:
+            bi = b.record * self.blocks.width + b.channel
+            raw = b.to_bytes()
+            tals, broken = parse_block(raw)
+            if not b.channel:
+                if _num(timekeeper(raw)) != self.record_starts[b.record]:
+                    raise AnnotationError("Proposed edit would change a record time.")
+                tals[0].timekeeping = True
+            if broken:
+                raise AnnotationError("The proposed annotation block is invalid.")
+            updated[bi] = Block(b.record, b.channel, b.offset, b.size, raw, tals)
+            writes.append((b.offset, b.raw, raw))
+        entries = [a for a in self.annotations if a.key[0] not in updated]
+        for bi, b in updated.items():
+            entries.extend(_entries(bi, b))
+        entries.sort(key=lambda a: a.key)
+        if Counter(a.signature() for a in work) != Counter(a.signature() for a in entries):
+            raise AnnotationError("Proposed changes could not be verified.")
+        if writes:
+            self._commit_ranges(writes)
+            for bi, b in updated.items():
+                self.blocks.store(bi, b)
+            self.annotations = entries
+            self.unreadable_records = 0
+        else:
+            h.revision.check(self.path)
         return mode
 
-    # ---- packing for a rewrite
-    @staticmethod
-    def _pack(stamps: list[bytes], starts: list[Decimal], working: list[Annotation],
-              old_block: int) -> tuple[list[list[TAL]], int]:
-        """Choose the annotation block size and place every annotation.
-
-        Each annotation goes into the record whose time covers its onset, or, if
-        that record is full, the next records with room (EDF+ allows any record).
-        The block size only needs to fit the longest single entry plus an even
-        share of the total, so a burst of detections in one second no longer
-        makes every record of the file bigger."""
-        n_rec = len(stamps)
-        tals = [(a.onset, a.tal()) for a in sorted(working, key=lambda a: a.onset)]
-        sizes = [len(t.to_bytes()) for _, t in tals]
-        stamp_len = [len(TAL(s, None, [b""], True).to_bytes()) for s in stamps]
-        longest = max(sizes, default=0)
-        share = -(-sum(sizes) // n_rec)                     # ceiling division
-        block = max(old_block, max(stamp_len) + longest + HEADROOM,
-                    max(stamp_len) + share + HEADROOM)
-        while True:
-            per_record = [[TAL(s, None, [b""], True)] for s in stamps]
-            free = [block - stamp_len[r] for r in range(n_rec)]
-            cursor = 0                                      # spill pointer (moves forward)
-            ok = True
-            for (onset, tal), size in zip(tals, sizes):
-                home = max(0, min(n_rec - 1, bisect_right(starts, onset) - 1))
-                rec = home if free[home] >= size else None
-                if rec is None:
-                    r = max(home + 1, cursor)
-                    while r < n_rec and free[r] < size:
-                        r += 1
-                    if r < n_rec:
-                        rec, cursor = r, r
-                    else:                                    # nothing ahead: look behind
-                        r = home - 1
-                        while r >= 0 and free[r] < size:
-                            r -= 1
-                        rec = r if r >= 0 else None
-                if rec is None:
-                    ok = False
-                    break
-                per_record[rec].append(tal)
-                free[rec] -= size
-            if ok:
-                return per_record, block
-            block = int(block * 1.5) + 2                   # rare: fragmentation, retry
-
-    # ---- full rewrite (bigger or new annotation channel)
-    def _rewrite(self, working: list[Annotation], expected: Counter, progress) -> None:
+    def _commit_ranges(self, writes):
+        """Hold originals in memory until flush and read-back finish. Roll back on error."""
         h = self.header
-        n_rec = h.complete_records
-        if n_rec == 0:
-            raise AnnotationError("the file has no complete data records")
-        # time-keeping stamps: keep originals where they exist
-        stamps: list[bytes] = []
-        old_first = {b.record: b for b in self.blocks if b.channel == 0}
-        for r in range(n_rec):
-            b = old_first.get(r)
-            if self.in_place_ok and b is not None and b.tals and b.tals[0].timekeeping:
-                stamps.append(b.tals[0].onset)
-            else:
-                stamps.append(fmt_seconds(self.record_starts[r], True))
-        starts = [_num(s) for s in stamps]
-        per_record, need = self._pack(stamps, starts, working,
-                                      2 * h.samples_per_record[h.annotation_signals[0]]
-                                      if h.annotation_signals else 0)
+        with storage.source(self.path, h.revision, writable=True) as f:
+            for offset, original, _ in writes:
+                f.seek(offset)
+                if storage.read_exact(f, len(original)) != original:
+                    raise AnnotationError("An annotation changed on disk. Reload the file.")
+            h.revision.check(self.path, f, header_length=h.header_bytes)
+            attempted = 0
+            try:
+                for offset, _, new in writes:
+                    f.seek(offset)
+                    attempted += 1
+                    storage.write_exact(f, new)
+                storage.sync(f)
+                h.revision.check(self.path, f, after_write=True)
+                for offset, _, new in writes:
+                    f.seek(offset)
+                    if storage.read_exact(f, len(new)) != new:
+                        raise AnnotationError("Read-back of the saved annotations failed.")
+            except BaseException as e:
+                try:
+                    for offset, original, _ in writes[:attempted]:
+                        f.seek(offset)
+                        storage.write_exact(f, original)
+                    storage.sync(f)
+                    for offset, original, _ in writes[:attempted]:
+                        f.seek(offset)
+                        if storage.read_exact(f, len(original)) != original:
+                            raise OSError("Recovery verification failed")
+                except BaseException as recovery:
+                    raise core.WriteFailure(
+                        f"Save failed ({e}). Recovery also failed ({recovery}). The file "
+                        "may be partly changed. Restore from a verified backup.", True) from e
+                raise
+            owner = os.fstat(f.fileno())
+        # Windows may only finalize mtime on closing the last write handle.
+        st = self.path.stat()
+        if not os.path.samestat(st, owner) or st.st_size != h.file_size:
+            raise core.WriteFailure("File changed after saving. Reopen and verify it.", True)
+        h.revision = storage.Revision.capture(st, h.raw + h.signal_raw)
 
+    def _stamp(self, r):
+        if self.in_place_ok:
+            entry = self.blocks.entries[r * self.blocks.width]
+            return entry.tals[0].onset if isinstance(entry, Block) else entry
+        return fmt_seconds(self.record_starts[r], True)
+
+    def _pack(self, working):
+        """Pin existing events, including pre-interval stimuli, to their record.
+
+        Only new events spill across records. Empty records cost no TAL objects.
+        """
+        n = len(self.record_starts)
+        largest_stamp = max(len(self._stamp(r)) for r in range(n)) + 3
+        pinned, fresh = {}, []
+        for a in working:
+            if a.key is not None:
+                bi, ti, xi = a.key
+                b = self.blocks[bi]
+                t = b.tals[ti]
+                data = TAL(t.onset, t.duration, [t.texts[xi]]).to_bytes()
+                pinned.setdefault(b.record, bytearray()).extend(data)
+            elif a.original_record is not None:
+                pinned.setdefault(a.original_record, bytearray()).extend(a.tal().to_bytes())
+            else:
+                fresh.append((a.onset, a.tal().to_bytes()))
+        fresh.sort(key=lambda item: item[0])
+        peak = max((len(v) for v in pinned.values()), default=0)
+        largest = max((len(data) for _, data in fresh), default=0)
+        total = sum(map(len, pinned.values())) + sum(len(data) for _, data in fresh)
+        limit = max(peak, largest, (total + n - 1) // n) + HEADROOM
+        if self.header.annotation_ranges:
+            limit = max(limit, self.header.annotation_ranges[0][1] - largest_stamp)
+        while True:
+            slots = {r: bytearray(data) for r, data in pinned.items()}
+            cursor = 0
+            for onset, data in fresh:
+                home = max(0, bisect_right(self.record_starts, onset) - 1)
+                r = home
+                if len(slots.get(r, b"")) + len(data) > limit:
+                    r = cursor
+                    while r < n and len(slots.get(r, b"")) + len(data) > limit:
+                        r += 1
+                    if r == n:
+                        break
+                    cursor = r
+                slots.setdefault(r, bytearray()).extend(data)
+            else:
+                return slots, largest_stamp + limit
+            limit = (limit * 3) // 2 + 2
+
+    def _rewrite(self, working, progress) -> None:
+        h = self.header
+        h.validate_layout()
+        n_rec = h.complete_records
+        per_record, need = self._pack(working)
         ann = h.annotation_signals
         fields = [[h.signal_raw[sum(SIG_FIELDS[:k]) * h.ns + w * i:
                                 sum(SIG_FIELDS[:k]) * h.ns + w * (i + 1)]
@@ -483,67 +665,53 @@ class AnnotationDoc:
         header = bytes(fixed) + signal_header
         assert len(header) == FIXED_HEADER * (new_ns + 1)
 
-        # channel byte ranges inside an old record
-        offs, pos = [], 0
-        for size in old_sizes:
-            offs.append(pos)
-            pos += size
-        tmp = self.path.with_name(self.path.name + ".annotations.part")
-        crc_src = 0
-        try:
-            with open(self.path, "rb") as src, open(tmp, "wb") as out:
-                out.write(header)
-                src.seek(h.header_bytes)
-                for r in range(n_rec):
-                    rec = src.read(h.record_size)
-                    if len(rec) != h.record_size:
-                        raise AnnotationError("unexpected end of file while rewriting")
-                    block = b"".join(t.to_bytes() for t in per_record[r]).ljust(new_block, b"\x00")
-                    parts = []
-                    for i, size in enumerate(old_sizes):
-                        chunk = rec[offs[i]:offs[i] + size]
-                        if i in ann:
-                            parts.append(block if i == target else bytes(size))
-                        else:
-                            crc_src = zlib.crc32(chunk, crc_src)
-                            parts.append(chunk)
-                    if target == h.ns:
-                        parts.append(block)
-                    out.write(b"".join(parts))
-                    if progress and r % 2000 == 0:
-                        progress(r, n_rec)
-                out.flush()
-                os.fsync(out.fileno())
-            # verify: annotations and every byte of signal data
-            check = AnnotationDoc.load(tmp)
-            if Counter(a.signature() for a in check.annotations) != expected:
-                raise AnnotationError("verification failed: annotations differ in the new file")
-            nh = check.header
-            new_offs, pos = [], 0
-            for n in nh.samples_per_record:
-                new_offs.append(pos)
-                pos += 2 * n
-            crc_new = 0
-            data_channels = [i for i in range(h.ns) if i not in ann]
-            with open(tmp, "rb") as f:
-                f.seek(nh.header_bytes)
-                for r in range(n_rec):
-                    rec = f.read(nh.record_size)
-                    for i in data_channels:
-                        crc_new = zlib.crc32(rec[new_offs[i]:new_offs[i] + old_sizes[i]], crc_new)
-            if crc_new != crc_src:
-                raise AnnotationError("verification failed: signal data differs in the new file")
-            if [nh.labels[i] for i in data_channels] != [h.labels[i] for i in data_channels]:
-                raise AnnotationError("verification failed: channel names differ")
+        def replacement(r):
+            if progress and r % 2000 == 0:
+                progress(r, n_rec)
+            stamp = self._stamp(r) + b"\x14\x14\x00"
+            return (stamp + per_record.get(r, b"")).ljust(new_block, b"\x00")
+
+        # Read each file once. Each signal span is hashed as a contiguous range.
+        source_hash, target_hash = hashlib.sha256(), hashlib.sha256()
+        expected = Counter(a.signature() for a in working)
+        pinned = Counter()
+        for a in working:
+            record = self.blocks[a.key[0]].record if a.key is not None else a.original_record
+            if record is not None:
+                pinned[(record, a.signature())] += 1
+        with storage.temporary_sibling(self.path) as (tmp, out):
+            with storage.source(self.path, h.revision, writable=True) as src:
+                h.revision.check(self.path, src, header_length=h.header_bytes)
+                storage.write_exact(out, header)
+                for bi, (_, _, old) in enumerate(_read_ranges(
+                        h, src, source_hash, out=out, replacements=replacement)):
+                    if old != self.blocks[bi].raw:
+                        raise AnnotationError("Source annotations changed. Reload before saving.")
+                storage.sync(out)
+                owner = os.fstat(out.fileno())
+                out.close()
+                check = AnnotationDoc.load(tmp, _signal_hash=target_hash)
+                nh = check.header
+                if (nh.raw + nh.signal_raw != header or nh.complete_records != n_rec
+                        or nh.file_size != len(header) + n_rec * nh.record_size
+                        or check.unreadable_records or check.record_starts != self.record_starts
+                        or Counter(a.signature() for a in check.annotations) != expected):
+                    raise AnnotationError("Verification failed for recording layout, timing or events.")
+                actual = Counter((a.original_record, a.signature()) for a in check.annotations)
+                if pinned - actual:
+                    raise AnnotationError("Verification failed. An event moved to a different record.")
+                if source_hash.digest() != target_hash.digest():
+                    raise AnnotationError("Verification failed. Signal data changed.")
+                if not os.path.samestat(owner, tmp.lstat()):
+                    raise AnnotationError("Temporary file changed during verification.")
+                h.revision.check(self.path, src, header_length=h.header_bytes)
+                if os.name != "nt":
+                    os.chmod(tmp, stat.S_IMODE(os.fstat(src.fileno()).st_mode) & 0o777)
+            # Windows requires closed handles for replacement.
+            nh.revision.check(tmp)
+            h.revision.check(self.path)
             os.replace(tmp, self.path)
-        except BaseException:
-            if tmp.exists():
-                tmp.unlink()
-            raise
-        # the verification load *is* the new state: reuse it instead of reading again
-        original = self.path
-        check.header.path = original
+        check.path = check.header.path = self.path
         self.__dict__.update(check.__dict__)
-        self.path = original
         if progress:
             progress(n_rec, n_rec)
