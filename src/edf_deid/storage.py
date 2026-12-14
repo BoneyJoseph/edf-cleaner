@@ -52,6 +52,29 @@ def sync(f):
     os.fsync(f.fileno())
 
 
+def _windows_lock(f, writable):
+    """One fixed byte beyond any EDF extent, independent of CRT seek limits."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD),
+                    ("event", wintypes.HANDLE)]
+
+    lock = ctypes.WinDLL("kernel32", use_last_error=True).LockFileEx
+    lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                     wintypes.DWORD, ctypes.POINTER(Overlapped)]
+    lock.restype = wintypes.BOOL
+    overlap = Overlapped()
+    overlap.offset_high = 0x7FFFFFFE
+    # LOCKFILE_FAIL_IMMEDIATELY, plus LOCKFILE_EXCLUSIVE_LOCK for writes.
+    if not lock(msvcrt.get_osfhandle(f.fileno()), 3 if writable else 1, 0, 1, 0,
+                ctypes.byref(overlap)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextmanager
 def source(path, revision, *, writable=False):
     """Nonblocking cooperation across processes. Closing the handle unlocks it.
@@ -64,10 +87,7 @@ def source(path, revision, *, writable=False):
     with open(path, "r+b" if writable else "rb") as f:
         try:
             if os.name == "nt":
-                import msvcrt
-                f.seek(revision.size + 1)
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK if writable else msvcrt.LK_NBRLCK, 1)
-                f.seek(0)
+                _windows_lock(f, writable)
             else:
                 import fcntl
                 task = fcntl.LOCK_EX if writable else fcntl.LOCK_SH

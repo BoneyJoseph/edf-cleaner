@@ -25,13 +25,18 @@ HEADINGS = {"clock": "Clock time", "elapsed": "From start", "duration": "Duratio
 
 # --- time helpers --------------------------------------------------------------
 
-def fmt_elapsed(sec: Decimal) -> str:
-    total_ms = int((sec * 1000).to_integral_value())
-    sign = "-" if total_ms < 0 else ""
-    h, rem = divmod(abs(total_ms), 3_600_000)
-    m, rem = divmod(rem, 60_000)
-    s, ms = divmod(rem, 1000)
-    return f"{sign}{h}:{m:02d}:{s:02d}.{ms:03d}"
+def _format_ticks(ticks, scale, digits, width=1):
+    whole, fraction = divmod(ticks, scale)
+    hours, seconds = divmod(whole, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:0{width}d}:{minutes:02d}:{seconds:02d}.{fraction:0{digits}d}"
+
+
+def fmt_elapsed(sec: Decimal, digits=3) -> str:
+    scale = 10 ** digits
+    ticks = int((sec * scale).to_integral_value())
+    sign = "-" if ticks < 0 else ""
+    return sign + _format_ticks(abs(ticks), scale, digits)
 
 
 def fmt_duration(d: Decimal | None) -> str:
@@ -52,11 +57,10 @@ def fmt_clock(doc: AnnotationDoc, onset: Decimal) -> str:
     if doc.start is None:
         return ""
     t = start_of_day_seconds(doc) + onset
-    day, total_ms = divmod(int((t * 1000).to_integral_value()), 86_400_000)
-    h, rem = divmod(total_ms, 3_600_000)
-    m, rem = divmod(rem, 60_000)
-    s, ms = divmod(rem, 1000)
-    return f"Day {int(day) + 1}  {h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+    digits = doc.display_digits
+    scale = 10 ** digits
+    day, ticks = divmod(int((t * scale).to_integral_value()), 86400 * scale)
+    return f"Day {day + 1}  " + _format_ticks(ticks, scale, digits, width=2)
 
 
 def parse_time(text: str) -> Decimal:
@@ -115,7 +119,7 @@ class AnnotationDialog(tk.Toplevel):
                 c = ttk.Combobox(box, textvariable=v_day, values=days, state="readonly",
                                  width=18)
                 c.grid(row=0, column=0)
-                e = ttk.Entry(box, textvariable=v_time, width=13)
+                e = ttk.Entry(box, textvariable=v_time, width=17)
                 e.grid(row=0, column=1, padx=(u(8), 0))
                 return c, e
 
@@ -126,15 +130,17 @@ class AnnotationDialog(tk.Toplevel):
             hint = "Clock time HH:MM:SS.sss. Leave Offset and Duration empty for a single time point."
         else:
             label("Onset (from start)", 1)
-            self.e_on = ttk.Entry(card, textvariable=self.v_on_time, width=14)
+            self.e_on = ttk.Entry(card, textvariable=self.v_on_time, width=17)
             self.e_on.grid(row=1, column=1, sticky="w", pady=u(4))
             label("Offset (from start)", 2)
-            self.e_off = ttk.Entry(card, textvariable=self.v_off_time, width=14)
+            self.e_off = ttk.Entry(card, textvariable=self.v_off_time, width=17)
             self.e_off.grid(row=2, column=1, sticky="w", pady=u(4))
             hint = "H:MM:SS.sss from the start. Leave Offset and Duration empty for a single time point."
         label("Duration (s)", 3)
         self.e_dur = ttk.Entry(card, textvariable=self.v_dur, width=14)
         self.e_dur.grid(row=3, column=1, sticky="w", pady=u(4))
+        if self.doc.display_digits == 6:
+            hint = hint.replace("SS.sss", "SS.ssssss")
         ttk.Label(card, text=hint, style="CardHint.TLabel").grid(
             row=4, column=1, columnspan=3, sticky="w", pady=(u(4), 0))
         self.l_err = ttk.Label(card, text="", style="CardError.TLabel")
@@ -175,7 +181,8 @@ class AnnotationDialog(tk.Toplevel):
             return []
         first = self.doc.start.date()
         span = start_of_day_seconds(self.doc) + self.doc.length
-        n = max(1, int((span * 1000).to_integral_value()) // 86_400_000 + 1)
+        scale = 10 ** self.doc.display_digits
+        n = max(1, int((span * scale).to_integral_value()) // (86400 * scale) + 1)
         return [f"Day {i + 1} · {(first + timedelta(days=i)).isoformat()}" for i in range(n)]
 
     def _set_point(self, sec: Decimal, v_day: tk.StringVar, v_time: tk.StringVar) -> None:
@@ -187,7 +194,7 @@ class AnnotationDialog(tk.Toplevel):
             v_day.set(days[max(0, min(idx, len(days) - 1))])
             v_time.set(clock)
         else:
-            v_time.set(fmt_elapsed(sec))
+            v_time.set(fmt_elapsed(sec, self.doc.display_digits))
 
     def _get_point(self, v_day: tk.StringVar, v_time: tk.StringVar) -> Decimal | None:
         text = v_time.get().strip()
@@ -307,7 +314,11 @@ class AnnotationEditor(tk.Toplevel):
         head.grid(row=0, column=0, sticky="ew", pady=(0, u(10)))
         head.columnconfigure(1, weight=1)
         ttk.Label(head, text="Annotations", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        info = [doc.path.name]
+        rates = doc.sample_rates
+        frequency = (f"{rates[0]:f} Hz" if len(rates) == 1 else
+                     f"{rates[0]:f}–{rates[-1]:f} Hz")
+        channels = doc.header.ns - len(doc.header.annotation_signals)
+        info = [doc.path.name, f"{channels} ch", frequency]
         if doc.start is not None:
             info.append(f"starts {doc.start:%Y-%m-%d %H:%M:%S}")
         info.append(f"{fmt_elapsed(doc.length).split('.')[0]} long")
@@ -332,6 +343,8 @@ class AnnotationEditor(tk.Toplevel):
         self.tree = ttk.Treeview(card, columns=COLUMNS, show="headings",
                                  selectmode="extended", height=14)
         widths = {"clock": 170, "elapsed": 120, "duration": 90, "text": 360}
+        if doc.display_digits == 6:
+            widths.update(clock=205, elapsed=153, text=292)
         for c in COLUMNS:
             self.tree.heading(c, text=HEADINGS[c], command=lambda c=c: self._sort_by(c),
                               anchor="w" if c in ("text", "clock") else "e")
@@ -411,6 +424,7 @@ class AnnotationEditor(tk.Toplevel):
     def _filter_changed(self):
         if self._filter_job:
             self.after_cancel(self._filter_job)
+            self._filter_job = None
         if len(self.work) < 500:
             self._refresh()
         else:
@@ -444,7 +458,7 @@ class AnnotationEditor(tk.Toplevel):
                 key = (a.onset, a.duration)
                 values = self._values.get(key)
                 if values is None:
-                    values = (fmt_clock(self.doc, a.onset), fmt_elapsed(a.onset),
+                    values = (fmt_clock(self.doc, a.onset), fmt_elapsed(a.onset, self.doc.display_digits),
                               fmt_duration(a.duration))
                     if len(self._values) < 50000:
                         self._values[key] = values

@@ -94,7 +94,9 @@ Channel offsets come from the individual samples-per-record fields. The cleaner 
 not resample, normalize, or decode waveform values. The existing header limit is 4,096
 signals including annotation channels. There is no 4 kHz sampling-rate ceiling.
 Tests cover 32, 128, 300, 320, 384 and 512 EEG channels at 4,000 to 8,192 Hz,
-including a record larger than 8 MiB and a mixed-rate layout. Always check the
+including a record larger than 8 MiB and a mixed-rate layout. The editor shows
+microseconds for rates above 1,000 Hz and preserves original times during text-only
+edits. The CSV seconds column retains the full stored decimal value. Always check the
 specific acquisition format with your downstream reader.
 
 The default overwrite reads and verifies headers without a waveform pass. Annotation

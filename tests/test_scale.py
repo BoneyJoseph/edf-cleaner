@@ -219,3 +219,26 @@ def test_confirm_once_or_cancel(edf_factory, monkeypatch):
     assert path.read_bytes() == original and len(calls) == 1
     assert doc.save([], confirm=lambda mode: True) == "in-place"
     assert len(calls) == 2
+
+
+def test_adjacent_high_rate_events_are_distinct(tmp_path):
+    from edf_deid.annot_gui import fmt_clock, fmt_elapsed
+    p = tmp_path / "high.edf"
+    generate(p, 320, 4096, 2, "0.125")
+    doc = AnnotationDoc.load(p)
+    period = D(1) / 4096
+    assert doc.display_digits == 6
+    assert fmt_clock(doc, period) == "Day 1  12:34:56.000244"
+    assert fmt_elapsed(period * 2, doc.display_digits) == "0:00:00.000488"
+    doc.save([Annotation(period, None, "a"), Annotation(2 * period, None, "b")])
+    assert [a.onset for a in AnnotationDoc.load(p).annotations] == [period, 2 * period]
+
+
+def test_active_editor_lock_stops_cleaner(edf_factory):
+    p = edf_factory(edfplus=True)
+    before = p.read_bytes()
+    with storage.source(p, core.read_header(p).revision, writable=True):
+        r = core.run_batch(p.parent, core.Options())
+        assert r.failed and not r.failed[0].changed
+    assert p.read_bytes() == before
+    assert core.run_batch(p.parent, core.Options()).ok

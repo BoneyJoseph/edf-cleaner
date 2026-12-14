@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from pathlib import Path
 
 from . import core, storage
@@ -324,6 +325,19 @@ class AnnotationDoc:
                       else _read_ranges(h, f, _signal_hash))
             for bi, (off, first, raw) in enumerate(source):
                 record, channel = divmod(bi, blocks.width)
+                # A timing-only record is the common case on long EEGs. Skip all
+                # TAL object allocation when the exact canonical block matches.
+                if first:
+                    physical = raw.rstrip(b"\x00")
+                    if (len(physical) < len(raw) and physical.endswith(b"\x14\x14")
+                            and _valid_number(physical[:-2], True)):
+                        stamp = physical[:-2]
+                        onset = _num(stamp)
+                        timeline.add(record, onset)
+                        if interrupted:
+                            gaps.append(onset)
+                        blocks.entries.append(stamp)
+                        continue
                 tals, broken = parse_block(raw)
                 b = Block(record, channel, off, len(raw), raw, tals, broken)
                 if first:
@@ -370,6 +384,16 @@ class AnnotationDoc:
     def start(self) -> datetime | None:
         return self.header.start
 
+    @cached_property
+    def sample_rates(self):
+        return tuple(sorted({Decimal(n) / self.record_duration
+                             for i, n in enumerate(self.header.samples_per_record)
+                             if i not in self.header.annotation_signals}))
+
+    @property
+    def display_digits(self):
+        return 6 if self.sample_rates[-1] > 1000 else 3
+
     @property
     def length(self) -> Decimal:
         if not self.record_starts:
@@ -383,8 +407,8 @@ class AnnotationDoc:
         """Checks for a new or edited annotation (stored ones are not re-checked)."""
         if a.key is not None:
             return
-        if not a.text or clean_text(a.text) != a.text:
-            raise AnnotationError("Enter annotation text without control or padding characters.")
+        if not a.text.strip() or any(ord(c) < 32 and c not in "\t\n\r" for c in a.text):
+            raise AnnotationError("Enter annotation text without control characters.")
         if not a.onset.is_finite() or (a.duration is not None and not a.duration.is_finite()):
             raise AnnotationError("Enter a finite time.")
         if a.orig_times is not None and a.orig_times == (a.onset, a.duration):
