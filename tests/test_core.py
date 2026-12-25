@@ -218,10 +218,10 @@ def test_header_only_io_when_keeping_annotations(edf_factory, tmp_path, monkeypa
         def read(self, *a): ops["n"] += 1; return self._f.read(*a)
         def write(self, *a): ops["n"] += 1; return self._f.write(*a)
 
-    monkeypatch.setattr(core, "open", lambda *a, **k: Counting(real_open(*a, **k)),
+    monkeypatch.setattr(core.storage, "open", lambda *a, **k: Counting(real_open(*a, **k)),
                         raising=False)
     run_batch(tmp_path, Options(subject_id="S1"))
-    assert ops["n"] <= 8, ops          # plan read + 1 write + read-back (not 400+)
+    assert 0 < ops["n"] <= 8, ops          # plan read + 1 write + read-back (not 400+)
 
 
 def test_chunked_pass_matches_record_by_record(edf_factory, tmp_path, monkeypatch):
@@ -491,14 +491,14 @@ def _fail_read_back(monkeypatch):
     monkeypatch.setattr(core, "read_header", flaky)
 
 
-def test_failure_after_writing_is_reported_as_changed(edf_factory, tmp_path, monkeypatch):
+def test_failure_after_writing_restores_original(edf_factory, tmp_path, monkeypatch):
     p = edf_factory()
     before = p.read_bytes()
     _fail_read_back(monkeypatch)
     res = run_batch(tmp_path, Options(subject_id="S1"))
     f = res.failed[0]
-    assert f.changed is True and "read-back" in f.error
-    assert p.read_bytes() != before                 # it really was changed
+    assert f.changed is False and "read-back" in f.error and "Restored" in f.error
+    assert p.read_bytes() == before
 
 
 def test_failure_in_copy_mode_leaves_original_and_no_copy(edf_factory, tmp_path, monkeypatch):

@@ -5,18 +5,22 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import font as tkfont
 
+from .theme import ACCENT, BORDER, INK, PALE, SURFACE
+
 
 class Tooltip:
     """Plain hover tooltip; `text` may be a string or a callable returning one."""
 
     def __init__(self, widget: tk.Widget, text, delay: int = 450):
         self.widget, self.text, self.delay = widget, text, delay
-        self.bg, self.fg, self.bd = "#FFFFFF", "#202420", "#C8CCC7"   # Dicom Cleaner tooltip
+        self.bg, self.fg, self.bd = SURFACE, INK, BORDER
         self._job = None
         self._tip: tk.Toplevel | None = None
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+        widget.bind("<Unmap>", self._hide, add="+")
 
     def _schedule(self, _e=None):
         self._cancel()
@@ -28,10 +32,14 @@ class Tooltip:
             self._job = None
 
     def _show(self):
+        self._job = None
+        if self._tip is not None or not self.widget.winfo_ismapped():
+            return
         text = self.text() if callable(self.text) else self.text
         if not text:
             return
         tip = self._tip = tk.Toplevel(self.widget)
+        tip.withdraw()
         tip.overrideredirect(True)
         tip.attributes("-topmost", True)
         frame = tk.Frame(tip, bg=self.bd, padx=1, pady=1)
@@ -43,7 +51,10 @@ class Tooltip:
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
         screen_w = self.widget.winfo_screenwidth()
         x = min(x, screen_w - tip.winfo_reqwidth() - 8)
-        tip.geometry(f"+{x}+{y}")
+        if y + tip.winfo_reqheight() > self.widget.winfo_screenheight() - 6:
+            y = self.widget.winfo_rooty() - tip.winfo_reqheight() - 6
+        tip.geometry(f"+{max(0, x)}+{max(0, y)}")
+        tip.deiconify()
 
     def _hide(self, _e=None):
         self._cancel()
@@ -63,10 +74,10 @@ class ResearchBanner(tk.Canvas):
     TOOLTIP = (f"{LEAD} · {WARNING}\nNot validated for HIPAA de-identification. "
                "Check the output before sharing outside your team.")
 
-    FILL, BORDER, ICON = "#FFF4DC", "#E8B54A", "#B7791F"
-    LEAD_TEXT, SEPARATOR, WARNING_TEXT = "#5A3E0B", "#E8CC8E", "#C62828"
+    FILL, BORDER, ICON = "#FFF9ED", "#EAD5A8", "#B7791F"
+    LEAD_TEXT, SEPARATOR, WARNING_TEXT = "#5A3E0B", "#E8CC8E", "#A82E2C"
 
-    def __init__(self, master, scale: float = 1.0, background: str = "#F4F4F3"):
+    def __init__(self, master, scale: float = 1.0, background: str = PALE):
         self.k = scale
         base = tkfont.nametofont("BnelBody").actual("family") \
             if "BnelBody" in tkfont.names() else "Segoe UI"
@@ -140,8 +151,8 @@ class ResearchBanner(tk.Canvas):
 class Spinner(tk.Canvas):
     """Small rotating ring (Windows-style busy indicator) in the accent colour."""
 
-    def __init__(self, master, size: int = 14, color: str = "#5C7564",
-                 track: str = "#DDE0DC", background: str = "#F4F4F3"):
+    def __init__(self, master, size: int = 14, color: str = ACCENT,
+                 track: str = BORDER, background: str = PALE):
         super().__init__(master, width=size, height=size, highlightthickness=0, bd=0,
                          background=background)
         w = max(2, round(size / 6))
@@ -151,6 +162,7 @@ class Spinner(tk.Canvas):
         self.arc = self.create_arc(*box, start=90, extent=120, style="arc",
                                    outline=color, width=w)
         self._angle, self._job = 90, None
+        self.bind("<Destroy>", lambda e: self.stop(), add="+")
 
     def start(self) -> None:
         if self._job is None:

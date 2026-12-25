@@ -66,7 +66,10 @@ def test_button_text_follows_selection(app, tmp_path):
         make_edf(tmp_path / f"n{i}.edf", edfplus=True)
     assert str(app.b_run.cget("text")) == "Clean" and app.b_run.instate(["disabled"])
     select(app, tmp_path)
-    assert str(app.b_run.cget("text")) == "Clean 3 files"
+    assert app.v_copy.get() and app.v_neutral.get()
+    assert str(app.b_run.cget("text")) == "Clean 3 files as copies"
+    app.v_copy.set(False)
+    assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files")
     app.v_copy.set(True)
     assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files as copies")
 
@@ -108,7 +111,7 @@ def test_rejected_drop_does_not_lose_the_scan(app, tmp_path):
     (tmp_path / "notes.txt").write_text("x")
     app._on_drop(E())
     assert pump(app, lambda: app.summary is not None)
-    assert str(app.b_run.cget("text")) == "Clean 1 file"
+    assert str(app.b_run.cget("text")) == "Clean 1 file as copies"
 
 
 def test_run_and_cancel(app, tmp_path, monkeypatch):
@@ -271,9 +274,9 @@ def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
     import threading
     orig = annotations.AnnotationDoc.load.__func__
     gate = threading.Event()                           # hold the read until checked
-    def slow(cls, path):
+    def slow(cls, path, **kwargs):
         gate.wait(10)
-        return orig(cls, path)
+        return orig(cls, path, **kwargs)
     monkeypatch.setattr(annotations.AnnotationDoc, "load", classmethod(slow))
     app.open_editor(p)
     try:
@@ -322,9 +325,11 @@ def test_export_error_is_reported(app, tmp_path, monkeypatch):
     monkeypatch.setattr(filedialog, "asksaveasfilename",
                         lambda **k: str(tmp_path / "missing_dir" / "x.csv"))
     ed._export()
+    assert pump(app, lambda: not ed.saving)
     assert shown and "could not be exported" in shown[0]
     monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "ok.csv"))
     ed._export()
+    assert pump(app, lambda: not ed.saving)
     assert "Spike" in (tmp_path / "ok.csv").read_text(encoding="utf-8-sig")
 
 
@@ -373,6 +378,7 @@ def test_selection_invalidated_during_debounce(app, tmp_path, edf_factory):
 
 def test_files_added_after_scan_are_not_selected(app, tmp_path, edf_factory):
     first = edf_factory()
+    app.v_copy.set(False)
     select(app, tmp_path)
     late = edf_factory("later.edf")
     before = late.read_bytes()
@@ -388,7 +394,7 @@ def test_reload_error_keeps_pending_edits(app, edf_factory, monkeypatch):
     editor.dirty = True
     old = editor.work
 
-    def fail(cls, path):
+    def fail(cls, path, **kwargs):
         raise OSError("read failure")
 
     monkeypatch.setattr(AnnotationDoc, "load", classmethod(fail))

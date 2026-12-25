@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
@@ -65,7 +67,10 @@ jobs:
           Compress-Archive -Path $folder -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  BNEL-EDF-Cleaner-$v-Windows-x64.zip" | Out-File -Encoding ascii "$zip.sha256"
-          "exe=$folder/BNEL EDF Cleaner.exe" >> $env:GITHUB_OUTPUT
+          # Smoke-test the exact archive a user will extract, including the path with spaces.
+          Expand-Archive -LiteralPath $zip -DestinationPath "build/unpacked" -ErrorAction Stop
+          "exe=build/unpacked/BNEL EDF Cleaner $v/BNEL EDF Cleaner.exe" >> $env:GITHUB_OUTPUT
+          Write-Output "Package SHA256 $hash"
 
       - name: Verify high-density EEG round trip with packaged EXE
         run: python packaging/check_frozen.py "${{ steps.pkg.outputs.exe }}"
@@ -91,8 +96,10 @@ jobs:
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $g.Dispose()
             New-Item -ItemType Directory -Force screenshots | Out-Null
             $bmp.Save("screenshots/windows-screenshot.png")
+            $bmp.Dispose()
             Write-Output 'Verified: the packaged app opens its window.'
           } finally {
             Get-Process -Name 'BNEL EDF Cleaner' -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; if (-not $_.WaitForExit(5000)) { $_.Kill() } }

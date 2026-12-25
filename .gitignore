@@ -1,9 +1,10 @@
 # Never commit recordings - this repo is public at times.
-*.edf
-*.EDF
-*.bdf
-*.BDF
-*.rec
+*.[eE][dD][fF]
+*.[bB][dD][fF]
+*.[rR][eE][cC]
+*.[cC][sS][vV]
+.coverage
+htmlcov/
 *.part
 
 # Python

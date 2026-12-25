@@ -1,85 +1,49 @@
-"""Generate the theme images and command icons (BNEL Dicom Cleaner look).
-
-Colours, radii and icon shapes follow BNEL Dicom Cleaner's Theme.java and
-UiIcons.java. Images are drawn at 8x and scaled down for smooth edges, for
-four display scales (100/125/150/200 %), into src/edf_deid/assets/theme/<scale>/.
-
-    python packaging/theme/make_theme.py
-"""
-from __future__ import annotations
-
-import math
+"""Render scalable ttk control backgrounds. Toolbar glyphs are separate assets."""
 from pathlib import Path
-
 from PIL import Image, ImageDraw
 
 OUT = Path(__file__).resolve().parents[2] / "src" / "edf_deid" / "assets" / "theme"
-SCALES = {"100": 1.0, "125": 1.25, "150": 1.5, "200": 2.0}
+WHITE, ACCENT, HOVER = "#FFFFFF", "#125E82", "#0C4F71"
+BORDER, FIELD, FOCUS = "#D9E2EA", "#BBCAD7", "#2475AD"
+DISABLED, PRESSED, ACTIVE = "#F1F4F7", "#E0EFF8", "#F0F8FD"
+
+# name, center, outline, radius. The corners stay fixed when ttk stretches the image.
+CONTROLS = [
+    ("card", WHITE, BORDER, 9),
+    ("button", WHITE, FIELD, 6),
+    ("button-hover", ACTIVE, "#8FAEC3", 6),
+    ("button-pressed", PRESSED, FOCUS, 6),
+    ("button-focus", WHITE, FOCUS, 6),
+    ("button-disabled", DISABLED, BORDER, 6),
+    ("accent", ACCENT, ACCENT, 6),
+    ("accent-hover", HOVER, HOVER, 6),
+    ("accent-pressed", "#093D5A", "#093D5A", 6),
+    ("accent-disabled", "#E4EBF0", "#E4EBF0", 6),
+    ("tool", WHITE, WHITE, 5),
+    ("tool-hover", ACTIVE, BORDER, 5),
+    ("tool-pressed", PRESSED, FIELD, 5),
+    ("entry", WHITE, FIELD, 6),
+    ("entry-invalid", "#FFF9F9", "#B32732", 6),
+    ("entry-focus", WHITE, FOCUS, 6),
+    ("entry-disabled", DISABLED, BORDER, 6),
+    ("check", WHITE, "#8298AB", 4),
+    ("check-hover", ACTIVE, FOCUS, 4),
+    ("check-disabled", DISABLED, FIELD, 4),
+    ("check-on", ACCENT, ACCENT, 4),
+    ("check-on-hover", HOVER, HOVER, 4),
+    ("check-on-disabled", "#A5B6C3", "#A5B6C3", 4),
+    ("trough", "#E4EBF0", "#E4EBF0", 2),
+    ("bar", ACCENT, ACCENT, 2),
+]
+
+
 SS = 8
-
 INK, MUTED_ICON = "#202420", "#8A9089"
-ACCENT, ACCENT_HOVER, ACCENT_PRESSED = "#5C7564", "#526A5A", "#465D4F"
-SURFACE, PALE, BORDER = "#FFFFFF", "#F4F4F3", "#E3E4E1"
-CONTROL_BORDER, HOVER, PRESSED = "#C8CCC7", "#F1F2F0", "#E5E7E3"
-DISABLED_BG, DISABLED_BORDER = "#EFEFED", "#DADBD8"
-AMBER = "#E8B54A"
-CHECK_BORDER, CHECK_BORDER_HOVER = "#777777", "#555555"
-
 
 def _rgba(c: str, a: int = 255):
     c = c.lstrip("#")
     return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4)) + (a,)
 
-
-def rounded(w, h, r, fill, border=None, bw=1.0, scale=1.0, inset_ring=None):
-    """Rounded rectangle tile (w,h,r in 1x px), drawn at SS x scale then reduced."""
-    W, H = round(w * scale), round(h * scale)
-    k = SS
-    im = Image.new("RGBA", (W * k, H * k), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    R = r * scale * k
-    if border:
-        d.rounded_rectangle([0, 0, W * k - 1, H * k - 1], R, fill=_rgba(border))
-        b = max(1.0, bw * scale) * k
-        d.rounded_rectangle([b, b, W * k - 1 - b, H * k - 1 - b], max(0, R - b),
-                            fill=_rgba(fill) if fill else (0, 0, 0, 0))
-        if not fill:   # keep the hole transparent
-            hole = Image.new("L", im.size, 0)
-            ImageDraw.Draw(hole).rounded_rectangle([b, b, W * k - 1 - b, H * k - 1 - b],
-                                                   max(0, R - b), fill=255)
-            im.putalpha(Image.composite(Image.new("L", im.size, 0), im.getchannel("A"), hole))
-    else:
-        d.rounded_rectangle([0, 0, W * k - 1, H * k - 1], R,
-                            fill=_rgba(fill) if fill else (0, 0, 0, 0))
-    return im.resize((W, H), Image.Resampling.LANCZOS)
-
-
-def checkbox(scale, fill, border, check=None, bw=1.0, gap=8):
-    """16 px box plus a transparent gap on the right (space before the label)."""
-    box = _checkbox_box(scale, fill, border, check, bw)
-    out = Image.new("RGBA", (box.width + round(gap * scale), box.height), (0, 0, 0, 0))
-    out.paste(box, (0, 0))
-    return out
-
-
-def _checkbox_box(scale, fill, border, check=None, bw=1.0):
-    s = 16
-    im = rounded(s, s, 4, fill, border, bw, scale)
-    if check:
-        k = SS
-        big = Image.new("RGBA", (round(s * scale) * k,) * 2, (0, 0, 0, 0))
-        d = ImageDraw.Draw(big)
-        u = scale * k
-        pts = [(3.8 * u, 8.2 * u), (6.6 * u, 11 * u), (12.2 * u, 5.2 * u)]
-        d.line(pts, fill=_rgba(check), width=round(1.8 * u), joint="curve")
-        for p in (pts[0], pts[-1]):
-            rr = 0.9 * u
-            d.ellipse([p[0] - rr, p[1] - rr, p[0] + rr, p[1] + rr], fill=_rgba(check))
-        im = Image.alpha_composite(im, big.resize(im.size, Image.Resampling.LANCZOS))
-    return im
-
-
-# --- icons: same 16-unit outline shapes as UiIcons.java ----------------------
 
 def icon(kind: str, color: str, scale: float) -> Image.Image:
     size = round(16 * scale)
@@ -136,47 +100,37 @@ def icon(kind: str, color: str, scale: float) -> Image.Image:
     return im.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def main() -> None:
-    for name, s in SCALES.items():
-        out = OUT / name
-        out.mkdir(parents=True, exist_ok=True)
-        imgs = {
-            "button": rounded(24, 24, 6, SURFACE, CONTROL_BORDER, 1, s),
-            "button-hover": rounded(24, 24, 6, HOVER, CONTROL_BORDER, 1, s),
-            "button-pressed": rounded(24, 24, 6, PRESSED, CONTROL_BORDER, 1, s),
-            "button-focus": rounded(24, 24, 6, SURFACE, ACCENT, 1.6, s),
-            "button-disabled": rounded(24, 24, 6, DISABLED_BG, DISABLED_BORDER, 1, s),
-            "accent": rounded(24, 24, 6, ACCENT, ACCENT, 1, s),
-            "accent-hover": rounded(24, 24, 6, ACCENT_HOVER, ACCENT_HOVER, 1, s),
-            "accent-pressed": rounded(24, 24, 6, ACCENT_PRESSED, ACCENT_PRESSED, 1, s),
-            "accent-disabled": rounded(24, 24, 6, "#EDEDED", DISABLED_BORDER, 1, s),
-            "tool": rounded(24, 24, 6, None, None, 1, s),
-            "tool-hover": rounded(24, 24, 6, HOVER, None, 1, s),
-            "tool-pressed": rounded(24, 24, 6, PRESSED, None, 1, s),
-            "entry": rounded(24, 24, 6, SURFACE, CONTROL_BORDER, 1, s),
-            "entry-focus": rounded(24, 24, 6, SURFACE, ACCENT, 2, s),
-            "entry-invalid": rounded(24, 24, 6, SURFACE, AMBER, 2, s),
-            "entry-disabled": rounded(24, 24, 6, PALE, DISABLED_BORDER, 1, s),
-            "card": rounded(24, 24, 8, SURFACE, BORDER, 1, s),
-            "trough": rounded(12, 5, 2.5, "#E0E0E0", None, 1, s),
-            "bar": rounded(12, 5, 2.5, ACCENT, None, 1, s),
-            "check": checkbox(s, SURFACE, CHECK_BORDER),
-            "check-hover": checkbox(s, SURFACE, CHECK_BORDER_HOVER),
-            "check-on": checkbox(s, ACCENT, ACCENT, "#FFFFFF"),
-            "check-on-hover": checkbox(s, ACCENT_HOVER, ACCENT_HOVER, "#FFFFFF"),
-            "check-disabled": checkbox(s, PALE, "#C2C5C0"),
-            "check-on-disabled": checkbox(s, "#C8CCC7", "#C8CCC7", "#FFFFFF"),
-        }
-        for kind in ("folder", "add", "clean", "open", "calendar", "alert", "stop",
-                     "notes", "plus", "edit", "remove", "export", "select"):
-            imgs[f"icon-{kind}"] = icon(kind, INK, s)
-            imgs[f"icon-{kind}-muted"] = icon(kind, MUTED_ICON, s)
-        imgs["icon-clean-white"] = icon("clean", "#FFFFFF", s)
-        imgs["icon-alert-amber"] = icon("alert", "#805D24", s)
-        for key, im in imgs.items():
-            im.save(out / f"{key}.png")
-    print("theme images written to", OUT)
+def render(scale):
+    def u(n):
+        return round(n * scale / 100)
+    dest = OUT / str(scale)
+    dest.mkdir(parents=True, exist_ok=True)
+    out, s, imgs = dest, scale / 100, {}
+    for kind in ("folder", "add", "clean", "open", "calendar", "alert", "stop",
+                 "notes", "plus", "edit", "remove", "export", "select"):
+        imgs[f"icon-{kind}"] = icon(kind, INK, s)
+        imgs[f"icon-{kind}-muted"] = icon(kind, MUTED_ICON, s)
+    imgs["icon-clean-white"] = icon("clean", "#FFFFFF", s)
+    imgs["icon-alert-amber"] = icon("alert", "#805D24", s)
+    for key, im in imgs.items():
+        im.save(out / f"{key}.png")
+    for name, fill, border, radius in CONTROLS:
+        check = name.startswith("check")
+        bar = name in ("bar", "trough")
+        w, h = (12, 5) if bar else (24, 16 if check else 24)
+        factor = 4
+        k = scale * factor / 100
+        image = Image.new("RGBA", (u(w) * factor, u(h) * factor))
+        draw = ImageDraw.Draw(image)
+        right = image.height if check else image.width
+        width = round(k * (2 if name.endswith(("focus", "invalid")) else 1))
+        draw.rounded_rectangle((0, 0, right-1, image.height-1), round(radius*k),
+                               fill, outline=border, width=width)
+        if name.startswith("check-on"):
+            draw.line([(4*k, 8*k), (7*k, 11*k), (12*k, 5*k)], WHITE, round(2*k), joint="curve")
+        image.resize((u(w), u(h)), Image.Resampling.LANCZOS).save(dest / f"{name}.png")
 
 
 if __name__ == "__main__":
-    main()
+    for scale in (100, 125, 150, 200):
+        render(scale)
