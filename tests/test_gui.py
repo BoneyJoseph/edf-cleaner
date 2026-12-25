@@ -264,6 +264,7 @@ def test_closing_editor_allows_cleaning_again(app, tmp_path):
     assert app.b_run.instate(["disabled"])
     ed._close()
     assert pump(app, lambda: app.b_run.instate(["!disabled"]))
+    assert app.editor is None
 
 
 def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):

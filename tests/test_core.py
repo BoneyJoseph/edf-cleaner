@@ -394,7 +394,8 @@ def test_cancel_between_files(edf_factory, tmp_path):
     done = []
     res = run_batch(tmp_path, Options(subject_id="S"),
                     progress=lambda i, n, name: done.append(i),
-                    should_stop=lambda: len(done) >= 2)   # stop once two files are done
+                    # The progress hook announces the next file before it is written.
+                    should_stop=lambda: (tmp_path / "b.edf").read_bytes()[8:88].rstrip() == b"S")
     assert res.cancelled and res.total == 4
     assert len(res.ok) == 2
     assert (tmp_path / "d.edf").read_bytes() == before

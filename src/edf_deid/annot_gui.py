@@ -346,7 +346,7 @@ def _export_csv(doc: AnnotationDoc, rows: tuple[Annotation, ...], dst: Path, *,
         with io.TextIOWrapper(raw, newline="", encoding="utf-8-sig") as stream:
             writer = csv.writer(stream)
             writer.writerow(["clock_time", "seconds_from_start", "duration_s", "annotation"])
-            for a in sorted(rows, key=lambda item: item.onset):
+            for a in rows:
                 if should_stop and should_stop():
                     raise CancelledError
                 writer.writerow([fmt_clock(doc, a.onset).replace("  ", " "), f"{a.onset:f}",

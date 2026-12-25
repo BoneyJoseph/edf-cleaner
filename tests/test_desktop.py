@@ -179,3 +179,32 @@ def test_scan_error_recovers(app, tmp_path, monkeypatch, edf_factory):
     monkeypatch.setattr(gui, "find_edf_files", actual)
     select(app, tmp_path)
     assert app.b_run.instate(["!disabled"])
+
+
+def test_csv_preserves_table_order(edf_factory, tmp_path):
+    from edf_deid.annot_gui import _export_csv
+    from edf_deid.annotations import AnnotationDoc
+
+    doc = AnnotationDoc.load(edf_factory(edfplus=True, annotations=[(1, "Later"), (2, "First")]))
+    out = tmp_path / "shown.csv"
+    assert _export_csv(doc, tuple(reversed(doc.annotations)), out) == 2
+    rows = out.read_text(encoding="utf-8-sig").splitlines()
+    assert rows[1].endswith(",First") and rows[2].endswith(",Later")
+
+
+def test_pack_cancellation_and_private_rewrite(edf_factory):
+    import sys
+    from decimal import Decimal
+    from concurrent.futures import CancelledError
+    from edf_deid.annotations import Annotation, AnnotationDoc
+
+    p = edf_factory(edfplus=True, ann_spr=6)
+    if sys.platform != "win32":
+        p.chmod(0o640)
+    doc = AnnotationDoc.load(p)
+    work = [Annotation(Decimal("1"), None, "Force a wider channel")]
+    with pytest.raises(CancelledError):
+        doc._pack(work, should_stop=lambda: True)
+    assert doc.save(work) == "rewrite"
+    if sys.platform != "win32":
+        assert p.stat().st_mode & 0o077 == 0

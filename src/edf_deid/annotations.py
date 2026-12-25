@@ -24,7 +24,6 @@ import hashlib
 import logging
 import os
 import shutil
-import stat
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Sequence
@@ -636,6 +635,7 @@ class AnnotationDoc:
                 h.revision.check(self.path, f, after_write=True, header_length=h.header_bytes)
             except BaseException as e:
                 try:
+                    h.revision.check(self.path, f, after_write=True, header_length=h.header_bytes)
                     for offset, original, _ in writes[:attempted]:
                         f.seek(offset)
                         storage.write_exact(f, original)
@@ -644,6 +644,7 @@ class AnnotationDoc:
                         f.seek(offset)
                         if storage.read_exact(f, len(original)) != original:
                             raise OSError("Recovery verification failed")
+                    h.revision.check(self.path, f, after_write=True, header_length=h.header_bytes)
                 except BaseException as recovery:
                     raise core.WriteFailure(
                         f"Save failed ({e}). Recovery also failed ({recovery}). The file "
@@ -668,14 +669,18 @@ class AnnotationDoc:
     def _clock_tal(self, r):
         return self._stamp(r) + b"\x14\x14\x00"
 
-    def _pack(self, working):
+    def _pack(self, working, should_stop=None):
         """Keep stored events in their original TAL, record and channel.
 
         Only new events spill across records. Empty records cost no TAL objects.
         """
         n = len(self.record_starts)
         if self.in_place_ok:
-            largest_stamp = max(len(self._stamp(r)) for r in range(n)) + 3
+            largest_stamp = 0
+            for r in range(n):
+                if not r % 1024:
+                    _checkpoint(should_stop)
+                largest_stamp = max(largest_stamp, len(self._stamp(r)) + 3)
         else:
             # Bound the decimal width without formatting millions of stamps.
             places = max(0, -self.record_duration.as_tuple().exponent,
@@ -687,6 +692,7 @@ class AnnotationDoc:
         pinned, secondary, fresh = {}, {}, []
         keep = {a.key for a in working if a.key is not None}
         for bi in sorted({key[0] for key in keep}):
+            _checkpoint(should_stop)
             block = self.blocks[bi]
             body = b"".join(t.to_bytes() for t in _retained(bi, block, keep))
             if block.channel:
@@ -696,6 +702,7 @@ class AnnotationDoc:
                     body = self._clock_tal(block.record) + body
                 pinned[block.record] = bytearray(body)
         for a in working:
+            _checkpoint(should_stop)
             if a.key is not None:
                 continue
             data = a.tal().to_bytes()
@@ -723,10 +730,13 @@ class AnnotationDoc:
 
             cursor = 0
             for onset, data in fresh:
+                _checkpoint(should_stop)
                 r = max(0, bisect_right(self.record_starts, onset) - 1)
                 if not fits(r, len(data)):
                     r = cursor
                     while r < n and not fits(r, len(data)):
+                        if not r % 1024:
+                            _checkpoint(should_stop)
                         r += 1
                     if r == n:
                         break
@@ -766,7 +776,7 @@ class AnnotationDoc:
         if not h.annotation_signals and h.ns >= core.MAX_SIGNALS:
             raise AnnotationError("Adding an annotation channel would exceed the signal limit.")
         _checkpoint(should_stop)
-        per_record, secondary, need = self._pack(working)
+        per_record, secondary, need = self._pack(working, should_stop)
         _checkpoint(should_stop)
         if need > core.MAX_ANNOTATION_BYTES:
             raise AnnotationError("The edited annotation block is too large to save safely.")
@@ -844,10 +854,8 @@ class AnnotationDoc:
                         annotations=expected_blocks, should_stop=should_stop, report=report)):
                     if old != self.blocks[bi].raw:
                         raise AnnotationError("Source annotations changed. Reload before saving.")
-                if os.name != "nt":
-                    # Use the open descriptor; a renamed path must never
-                    # redirect a permissions change to an unrelated file.
-                    os.fchmod(out.fileno(), stat.S_IMODE(os.fstat(src.fileno()).st_mode) & 0o777)
+                # Keep mkstemp's private permissions. The directory's group or
+                # default ACL may differ from that of the original recording.
                 storage.sync(out)
                 owner = os.fstat(out.fileno())
                 out.close()

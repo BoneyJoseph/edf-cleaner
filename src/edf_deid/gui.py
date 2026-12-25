@@ -105,9 +105,10 @@ class App(ttk.Frame):
         self._scan_job = None
         self._scan_running = False
         self._polling = False
-        self._poll_job = self._open_job = None
+        self._poll_job = self._open_job = self._drop_job = None
         self._last: tuple[ScanSummary, BatchResult] | None = None
-        self._scan_lock = threading.Lock()
+        self._active_summary = None
+        self._scanner: threading.Thread | None = None
         self._stop_open = threading.Event()
         self.last_output_dir: Path | None = None
         self.editor = None          # open annotation editor, if any
@@ -146,7 +147,7 @@ class App(ttk.Frame):
         if event.widget is self:
             self.scan_token += 1
             self._stop_open.set()
-            for job in (self._scan_job, self._open_job, self._poll_job):
+            for job in (self._scan_job, self._open_job, self._poll_job, self._drop_job):
                 if job:
                     self.after_cancel(job)
 
@@ -325,7 +326,7 @@ class App(ttk.Frame):
         if self.worker is not None:
             return
         self.sel_files = None
-        self.last_output_dir = self._last = None
+        self.last_output_dir = self._last = self._selection_dir = None
         self._set_path_text("")
         self.e_folder.focus_set()
         if not self._opening:
@@ -391,7 +392,7 @@ class App(ttk.Frame):
     def _on_drop(self, event):
         # This operation never takes ownership. Do not tell Explorer to move
         # or delete anything, including on rejected drops.
-        if self.worker:
+        if self.worker or self.grab_current() is not None:
             return "refuse_drop"
         try:
             paths = [Path(p) for p in self.root.tk.splitlist(event.data) if p]
@@ -399,9 +400,37 @@ class App(ttk.Frame):
             return "refuse_drop"
         if paths and all(p.suffix.lower() in EDF_EXTENSIONS for p in paths):
             self._use_files(paths)
-        elif len(paths) == 1 and paths[0].is_dir():
-            self.sel_files = None
-            self._set_path_text(str(paths[0]))
+        elif len(paths) == 1:
+            # A dropped network folder may take seconds to resolve. Never
+            # block Tk, or replace the existing selection for a rejected file.
+            pending, selection = queue.Queue(), (self.v_folder.get(), self.sel_files)
+            path = paths[0]
+
+            def classify():
+                try:
+                    pending.put(path.is_dir())
+                except (OSError, ValueError):
+                    pending.put(False)
+
+            def finish_drop():
+                self._drop_job = None
+                if selection != (self.v_folder.get(), self.sel_files) or self.worker:
+                    return
+                try:
+                    folder = pending.get_nowait()
+                except queue.Empty:
+                    self._drop_job = self.after(50, finish_drop)
+                    return
+                if folder:
+                    self.sel_files = None
+                    self._set_path_text(str(path))
+                else:
+                    self.l_status.configure(text="Drop one folder or a group of EDF files.")
+
+            if self._drop_job:
+                self.after_cancel(self._drop_job)
+            threading.Thread(target=classify, daemon=True).start()
+            self._drop_job = self.after(10, finish_drop)
         else:
             self.l_status.configure(text="Drop one folder or a group of EDF files.")
             return "refuse_drop"
@@ -440,6 +469,11 @@ class App(ttk.Frame):
             self._scan_message("Drop a folder or EDF files here, or choose them above."
                                if self.dnd else "Choose a folder or add individual EDF files.")
             return
+        # Keep at most one filesystem walk alive. On a slow network share
+        # the OS may take a while to return from an outstanding read.
+        if self._scanner is not None and self._scanner.is_alive():
+            self._scan_job = self.after(75, self._start_scan)
+            return
         self._scan_message("Checking files…")
         opts = self._gather_options()
         files = tuple(self.sel_files) if self.sel_files is not None else None
@@ -449,16 +483,15 @@ class App(ttk.Frame):
                 return token != self.scan_token
 
             try:
-                with self._scan_lock:
-                    if stale():
-                        return
-                    if files is not None:
-                        found = list(files)
-                    elif Path(folder).suffix.lower() in EDF_EXTENSIONS and not Path(folder).is_dir():
-                        found = [Path(folder)]
-                    else:
-                        found = find_edf_files(folder, opts, should_stop=stale)
-                    summary = scan(found, should_stop=stale)
+                if stale():
+                    return
+                if files is not None:
+                    found = list(files)
+                elif Path(folder).suffix.lower() in EDF_EXTENSIONS and not Path(folder).is_dir():
+                    found = [Path(folder)]
+                else:
+                    found = find_edf_files(folder, opts, should_stop=stale)
+                summary = scan(found, should_stop=stale)
                 if not stale():
                     self.queue.put(("scan", token, summary, None))
             except Exception as e:
@@ -466,7 +499,8 @@ class App(ttk.Frame):
                     self.queue.put(("scan", token, None, str(e) or type(e).__name__))
         self._scan_running = True
         try:
-            threading.Thread(target=work, daemon=True).start()
+            self._scanner = threading.Thread(target=work, daemon=True)
+            self._scanner.start()
         except RuntimeError as exc:
             self.queue.put(("scan", token, None, str(exc)))
         self._ensure_polling()
@@ -558,7 +592,7 @@ class App(ttk.Frame):
         self.b_alert.state(["disabled"] if busy else ["!disabled"])
         if not busy:
             self.e_folder.state(["readonly"] if self.sel_files else ["!readonly"])
-            if not self.v_folder.get():
+            if not self.v_folder.get() and not self._last:
                 self.b_clear.state(["disabled"])
             if not self.summary or not self.summary.files:
                 self.b_review.state(["disabled"])
@@ -692,8 +726,9 @@ class App(ttk.Frame):
         self.editor = AnnotationEditor(self.root, self.theme, doc, on_saved=self._schedule_scan)
         def editor_closed(e):
             if e.widget is self.editor:
+                self.editor = None
                 try:
-                    self.after(50, self._refresh)
+                    self.after_idle(self._refresh)
                 except tk.TclError:
                     pass                  # main window is closing too
         self.editor.bind("<Destroy>", editor_closed, add="+")
@@ -797,7 +832,7 @@ class App(ttk.Frame):
         review.append("All sample bytes will be checked." if opts.verify_all else
                       "Verification covers headers and any scrubbed annotation channels.")
         if not opts.make_copy:
-            review.append("Select Create a de-identified copy to keep the originals.")
+            review.append("Select Create copies to keep the originals.")
         if not messagebox.askyesno(APP_NAME, action + "\n\n" + "\n".join(review) + "\n\nContinue?",
                                    icon="warning", default="no", parent=self.root):
             return
@@ -806,6 +841,7 @@ class App(ttk.Frame):
             return
         self.stop_event.clear()
         folder = str(files[0].parent)
+        self._active_summary = summary
         self._last = None
         self.last_output_dir = self._output_dir()
 
@@ -875,6 +911,7 @@ class App(ttk.Frame):
                     self._finish(msg[1])
                 elif kind == "error":
                     self.worker = None
+                    self._active_summary = None
                     self._show_activity(False)
                     self._refresh()
                     self._schedule_scan()
@@ -889,7 +926,9 @@ class App(ttk.Frame):
 
     def _finish(self, res: BatchResult) -> None:
         self.worker = None
-        self._last = self.summary, res
+        summary = self._active_summary
+        self._last = summary, res
+        self._active_summary = None
         self._show_activity(False)
         self._refresh()
         if res.aborted:
@@ -906,8 +945,8 @@ class App(ttk.Frame):
         parts = ["Stopped" if res.cancelled else "Done", f"{len(ok):,} cleaned"]
         if bad:
             parts.append(f"{len(bad):,} failed")
-        if self.summary.bad:
-            parts.append(f"{len(self.summary.bad):,} skipped")
+        if summary.bad:
+            parts.append(f"{len(summary.bad):,} skipped")
         if res.cancelled:
             parts.append(f"{not_done:,} unchanged")
         self.l_status.configure(text=" · ".join(parts))
@@ -938,8 +977,8 @@ class App(ttk.Frame):
             lines += [f"• {f.source.name}: {f.error}" for f in bad_same[:10]]
             if len(bad_same) > 10:
                 lines.append(f"…and {len(bad_same) - 10:,} more")
-        if self.summary.bad:
-            lines.append(f"{len(self.summary.bad):,} skipped during scan.")
+        if summary.bad:
+            lines.append(f"{len(summary.bad):,} skipped during scan.")
         lines.append("See Last results for all files and warnings.")
         if self.last_output_dir is None:
             messagebox.showinfo(APP_NAME, "\n".join(lines), parent=self.root)

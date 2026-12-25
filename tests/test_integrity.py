@@ -327,3 +327,26 @@ def test_restored_interruption_propagates(edf_factory, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         core.run_batch(p.parent, core.Options())
     assert p.read_bytes() == original
+
+
+def test_free_space_preflight_sums_destination_volume(edf_factory, monkeypatch):
+    from types import SimpleNamespace
+    p = edf_factory()
+    q = edf_factory("other.edf")
+    free = p.stat().st_size + 16
+    checks = []
+
+    def capacity(folder):
+        checks.append(folder)
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(core.shutil, "disk_usage", capacity)
+    result = core.run_batch(p.parent, core.Options(make_copy=True))
+    assert "Insufficient space" in result.aborted and checks == [p.parent]
+    assert set(p.parent.iterdir()) == {p, q}
+
+    def unavailable(folder):
+        raise OSError("No capacity data for this share")
+
+    monkeypatch.setattr(core.shutil, "disk_usage", unavailable)
+    assert len(core.run_batch(p.parent, core.Options(make_copy=True)).ok) == 2

@@ -28,9 +28,10 @@ import hashlib
 import io
 import os
 import re
+import shutil
+import stat
 import struct
 import sys
-import stat
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -702,6 +703,9 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
                            or any(c in opts.copy_suffix for c in '/\\:<>"|?*')):
         raise ValueError("Invalid copy suffix")
     items, inputs, destinations, dates = [], set(), set(), {}
+    # One capacity query per volume, even for thousands of files on a share.
+    volumes = {}
+    parents = {}
     for n, p in enumerate(files, 1):
         if should_stop and should_stop():
             return items, "Cancelled"
@@ -714,7 +718,12 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
             item.destination = dst
             # Resolve only the parent: following an existing destination can
             # otherwise lose the collision or fail on a dangling symlink loop.
-            key = str(dst.parent.resolve() / dst.name).casefold()
+            if dst.parent not in parents:
+                try:
+                    parents[dst.parent] = dst.parent.resolve()
+                except (OSError, RuntimeError) as exc:
+                    return items, f"Cannot resolve output folder for {p.name} ({exc})"
+            key = str(parents[dst.parent] / dst.name).casefold()
             if key in destinations or os.path.lexists(dst):
                 return items, f"Output already exists or collides with another file: {dst.name}"
             destinations.add(key)
@@ -735,6 +744,10 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
                 return items, f"Duplicate input or file alias: {p.name}"
             inputs.add(identity)
             item.header = HeaderSummary(h.raw, h.is_edfplus, h.start, h.revision)
+            if opts.make_copy:
+                volume = (h.revision.device, parents[p.parent].anchor.casefold())
+                sample, needed = volumes.get(volume, (p.parent, 0))
+                volumes[volume] = sample, needed + h.file_size
         except (ValueError, OSError) as e:
             if reviewed is not None or opts.date_mode == "shift":
                 return items, f"File unavailable or unreadable: {p.name} ({e})"
@@ -746,6 +759,18 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
             if opts.date_mode == "shift":
                 return items, f"Shift needs every original date. Date unreadable in {p.name}"
             item.warnings.append("Unreadable date replaced with the target date.")
+    for folder, needed in volumes.values():
+        if should_stop and should_stop():
+            return items, "Cancelled"
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            # Some shares do not report free space. A failed staged write
+            # still never publishes a partial output.
+            continue
+        if free < needed:
+            return items, (f"Insufficient space for copies on the volume containing {folder}. "
+                           f"Need {needed:,} bytes, {free:,} available.")
     delta = opts.target_date - min(dates.values()) if dates and opts.date_mode == "shift" else None
     for item in items:
         if item.error:
@@ -892,6 +917,7 @@ def _overwrite(src, h, fixed, signals, scrub, full, result, should_stop):
     if scrub or full is not None:
         _checkpoint(should_stop)
 
+    _checkpoint(should_stop)
     attempted = 0
     try:
         for off, _, data in patches:
