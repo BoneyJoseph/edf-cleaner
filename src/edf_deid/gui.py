@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, CREDIT, __version__
+from . import APP_NAME, CREDIT, __version__, preferences
 from .core import (
     EDF_EXTENSIONS,
     MAX_SUBJECT_ID_LEN,
@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     DND_FILES = TkinterDnD = None
 
 ASSETS = Path(__file__).resolve().parent / "assets"
-DEFAULT_DATE = date(2000, 1, 1)
+DEFAULT_DATE = preferences.Preferences().target_date
 SUBJECT_HINT = f"Optional · Up to {MAX_SUBJECT_ID_LEN} printable ASCII characters"
 DATE_HINT = "Apply this date to all selected recordings."
 
@@ -115,17 +115,24 @@ class App(ttk.Frame):
         self.editor = None          # open annotation editor, if any
         self._opening = False       # editor file being read in the background
 
+        self._preference_job = None
+        self._preferences_dirty = False
+        try:
+            self._saved = preferences.load()
+        except (OSError, ValueError, RuntimeError):
+            self._saved = None
+        self._current = self._saved or preferences.Preferences()
         self.v_folder = tk.StringVar()
         self.v_subject = tk.StringVar()
-        self.v_recursive = tk.BooleanVar(value=False)
-        self.v_copy = tk.BooleanVar(value=True)
-        self.v_verify = tk.BooleanVar(value=False)
-        self.v_neutral = tk.BooleanVar(value=True)
-        self.v_time = tk.BooleanVar(value=False)
-        self.v_shift = tk.BooleanVar(value=False)
-        self.v_annot = tk.BooleanVar(value=False)
-        self.v_sex = tk.BooleanVar(value=False)
-        self.v_age = tk.BooleanVar(value=False)
+        self.v_recursive = tk.BooleanVar(value=self._current.recursive)
+        self.v_copy = tk.BooleanVar(value=self._current.make_copy)
+        self.v_verify = tk.BooleanVar(value=self._current.verify_all)
+        self.v_neutral = tk.BooleanVar(value=self._current.neutral_names)
+        self.v_time = tk.BooleanVar(value=self._current.clear_time)
+        self.v_shift = tk.BooleanVar(value=self._current.shift)
+        self.v_annot = tk.BooleanVar(value=self._current.remove_annotations)
+        self.v_sex = tk.BooleanVar(value=self._current.keep_sex)
+        self.v_age = tk.BooleanVar(value=self._current.keep_age)
 
         self._build()
         self.grid(sticky="nsew")
@@ -138,10 +145,52 @@ class App(ttk.Frame):
         self.v_subject.trace_add("write", lambda *_: self._check_subject())
         self.v_shift.trace_add("write", lambda *_: self._check_date())
         self.v_neutral.trace_add("write", lambda *_: self._refresh())
+        for variable in (self.v_recursive, self.v_copy, self.v_verify, self.v_neutral,
+                         self.v_time, self.v_shift, self.v_annot, self.v_sex, self.v_age,
+                         self.date.var):
+            variable.trace_add("write", self._preferences_changed)
         self._enable_drop()
         self.bind("<Destroy>", self._on_destroy, add="+")
-        self._refresh()
+        if self._saved is None:
+            self._settings_warning("Could not load settings. Check the defaults before cleaning.")
+        self._check_date()
         self._start_scan()          # shows the drop hint straight away
+
+    def _settings_warning(self, text: str) -> None:
+        self.l_settings.configure(text=text)
+        self.l_settings.grid()
+
+    def _preferences_changed(self, *_):
+        # Record the controls themselves. Batch options mask recursion for
+        # explicit files and numbering when overwriting originals.
+        try:
+            target = self.date.get()
+        except ValueError:
+            target = self._current.target_date  # date still being typed
+        self._current = preferences.Preferences(
+            make_copy=self.v_copy.get(), neutral_names=self.v_neutral.get(),
+            verify_all=self.v_verify.get(), recursive=self.v_recursive.get(),
+            shift=self.v_shift.get(), clear_time=self.v_time.get(),
+            remove_annotations=self.v_annot.get(), keep_sex=self.v_sex.get(),
+            keep_age=self.v_age.get(), target_date=target)
+        if self._preference_job:
+            self.after_cancel(self._preference_job)
+        self._preferences_dirty = True
+        self._preference_job = self.after(250, self._save_preferences)
+
+    def _save_preferences(self, closing=False):
+        self._preference_job = None
+        try:
+            if self._current != self._saved:
+                preferences.save(self._current)
+        except (OSError, ValueError, RuntimeError):
+            if not closing:
+                self._settings_warning("Could not save settings. Changes apply to this session only.")
+        else:
+            self._saved = self._current
+            self._preferences_dirty = False
+            if not closing:
+                self.l_settings.grid_remove()
 
     def _on_destroy(self, event) -> None:
         """Cancel pending timers when the window closes (no stray callbacks)."""
@@ -149,6 +198,10 @@ class App(ttk.Frame):
             self.scan_token += 1
             self._stop_open.set()
             self._stop_scan.set()
+            if self._preference_job:
+                self.after_cancel(self._preference_job)
+            if self._preferences_dirty:
+                self._save_preferences(closing=True)
             for job in (self._scan_job, self._open_job, self._poll_job, self._drop_job):
                 if job:
                     self.after_cancel(job)
@@ -238,7 +291,7 @@ class App(ttk.Frame):
         self.l_subject.grid(row=2, column=0, sticky="nw", pady=(u(5), 0))
         dates = ttk.Frame(c, style="Inner.TFrame")
         dates.grid(row=1, column=1, sticky="w")
-        self.date = DatePicker(dates, DEFAULT_DATE, MIN_YEAR, MAX_YEAR,
+        self.date = DatePicker(dates, self._current.target_date, MIN_YEAR, MAX_YEAR,
                                on_change=self._check_date, icon=t.icon("calendar"))
         self.date.grid(row=0, column=0)
         Tooltip(self.date.button, "Pick a date (Alt+Down)")
@@ -273,7 +326,10 @@ class App(ttk.Frame):
         self.k_verify = ttk.Checkbutton(c, variable=self.v_verify, text="Verify all samples")
         for i, w in enumerate((self.k_copy, self.k_neutral, self.k_verify)):
             w.grid(row=1, column=i, sticky="w", padx=(0, u(26)), pady=(u(8), 0))
-        Tooltip(self.k_copy, "Uncheck only if you have a backup and want to change the original files.")
+        self.l_settings = ttk.Label(c, style="CardError.TLabel")
+        self.l_settings.grid(row=2, column=0, columnspan=3, sticky="w", pady=(u(5), 0))
+        self.l_settings.grid_remove()
+        Tooltip(self.k_copy, "Create separate files instead of overwriting originals. This choice is remembered.")
         Tooltip(self.k_neutral, "Name copies recording_000001_deid.edf and so on, without source names.")
         Tooltip(self.k_verify, "Read every waveform byte to compare SHA-256 digests. This takes longer.")
 
@@ -824,6 +880,12 @@ class App(ttk.Frame):
                   + f" · {opts.target_date.isoformat()} · "
                   + ("Midnight" if opts.clear_time else "Original start time"),
                   "Check labels, transducers and filter descriptions for identifiers."]
+        if opts.recursive and files != [Path(self.v_folder.get().strip())]:
+            review.append("Include subfolders is on.")
+        if not opts.make_copy:
+            previous = sum(p.stem.casefold().endswith(opts.copy_suffix.casefold()) for p in files)
+            if previous:
+                review.append(f"Selection includes {_plural(previous, 'file')} ending in {opts.copy_suffix}.edf.")
         if opts.neutral_names:
             review.append("Copies will use numbered names in each source folder.")
         if summary.annotated and opts.remove_annotations:

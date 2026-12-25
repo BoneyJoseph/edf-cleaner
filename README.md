@@ -1,4 +1,4 @@
-# BNEL EDF Cleaner 2.3.0
+# BNEL EDF Cleaner 2.3.1
 
 Prepare research copies of EDF and EDF+ EEG recordings. The Windows app and command line run locally. The annotation editor can edit individual recordings and export the events shown in the table.
 
@@ -10,12 +10,20 @@ Boney Joseph, M.B.B.S. | Bioelectronics Neurophysiology and Engineering Lab
 
 Download the versioned artifact from a successful [Build Windows app](https://github.com/BoneyJoseph/edf-cleaner/actions/workflows/build-windows.yml) run on main. Actions downloads expire and can require a GitHub login. Extract the artifact, compare the inner ZIP against the accompanying SHA-256 checksum, then extract that ZIP. Keep the entire versioned folder together and launch **BNEL EDF Cleaner.exe**. Python is bundled.
 
+### Desktop preferences
+
+**Overwrite originals is the first-run default.** The app asks for confirmation before cleaning and selects **No** by default. Turn on **Create copies** to preserve the originals. **Use numbered names** is preselected for copies and can be changed independently.
+
+The desktop remembers all nine checkboxes and the last valid replacement date for your account, even if you close the app without running a batch. It starts each session with an empty file selection and Subject ID. The preferences file excludes paths, identifiers, recording metadata, annotations and results. **Clear** removes the current selection and results while keeping your preferences.
+
+Windows stores these choices in `%LOCALAPPDATA%\BNEL EDF Cleaner\preferences.json`. On macOS the folder is `~/Library/Application Support/BNEL EDF Cleaner`. On Linux it is `BNEL EDF Cleaner` under the XDG configuration directory (normally `~/.config`). To reset, close the app and remove only its `preferences.json` file. If preferences cannot be read the window warns you and shows the first-run defaults. Review the output mode before continuing.
+
 ### First run
 
 1. Click **Choose folder** or **Select files**. You can also drop one folder or a group of EDF files. Folder scans include subfolders only when requested. **Add files** appends to the scanned list. A specific file selection stays fixed until you change it.
 2. Check **Review files** for paths, skipped files and sizes. Ctrl or Shift selects multiple rows. **Remove selected** and **Clear** leave the files on disk. Folder scans in copy mode exclude existing names ending in `_deid.edf`. Review again after changing mode.
 3. Use a study code for **Subject ID** or leave it blank. Pick a date from 1985 through 2084. **Keep date intervals** moves the earliest included recording to that date and shifts the others by the same number of days. Without it every file gets the chosen date.
-4. Decide whether to remove annotations or reset the clock. Both are retained by default. Keep **Create copies** and **Use numbered names** selected. Enable **Verify all samples** for an independent read of the full output. It adds I/O and is off by default.
+4. Decide whether to remove annotations or reset the clock. Both are retained by default. Choose whether to overwrite or create copies. Enable **Verify all samples** for an independent read of the full output. It adds I/O and is off by default.
 5. Review the confirmation, then run **Clean**. **Cancel** stops preparatory work or a staged copy at a safe point. An active in-place commit finishes first. Already completed files remain saved.
 6. Inspect **Last results** for warnings, failures, skipped inputs and output names. The list lasts until another run, Clear or exit. **Open folder** is available for a single location. Only transfer the reviewed outputs. The folder also contains the unmodified inputs when creating copies.
 
@@ -64,7 +72,7 @@ edf-deid "D:/study/P07" -s P07 --copy --neutral-names --remove-annotations --ver
 edf-deid "D:/study/P07" -s P07 --copy --neutral-names --remove-annotations --verify-all
 ```
 
-Unlike the desktop, the CLI keeps its existing overwrite mode when `--copy` is omitted. It requires confirmation unless `--yes` is supplied. Use `--shift` with `--date YYYY-MM-DD` for relative dates and `--clear-time` to reset the clock. Dry run checks headers and destinations only. Inspect warnings and the exit status before using the outputs. Terminal output may contain source paths.
+The CLI ignores desktop preferences and uses overwrite mode when `--copy` is omitted. It requires confirmation unless `--yes` is supplied. Use `--shift` with `--date YYYY-MM-DD` for relative dates and `--clear-time` to reset the clock. Dry run checks headers and destinations only. Inspect warnings and the exit status before using the outputs. Terminal output may contain source paths.
 
 ## Development and builds
 
