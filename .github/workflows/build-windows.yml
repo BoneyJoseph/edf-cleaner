@@ -130,13 +130,13 @@ jobs:
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
-          retention-days: 3   # keeps artifact storage small once the repo is private
+          retention-days: 1   # repository maximum
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-screenshot
           path: screenshots/*.png
-          retention-days: 3
+          retention-days: 1
 
   release:
     # only for version tags; the only job allowed to write to the repo

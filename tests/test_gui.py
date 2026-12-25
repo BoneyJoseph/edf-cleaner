@@ -125,15 +125,32 @@ def test_run_and_cancel(app, tmp_path, monkeypatch):
     monkeypatch.setattr(messagebox, "askyesno",
                         lambda *a, **k: asked.append((a[1], k.get("default"))) or
                         ("Open the folder" not in a[1]))
+    import threading
     from edf_deid import core
     orig = core.deidentify_file
-    monkeypatch.setitem(core.run_batch.__globals__, "deidentify_file",
-                        lambda item, opts: (time.sleep(0.25), orig(item, opts))[1])
+    entered, resume = threading.Event(), threading.Event()
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def first_file(item, opts):
+        entered.set()
+        if not resume.wait(30):
+            raise TimeoutError("The test did not release the worker")
+        return orig(item, opts)
+
+    monkeypatch.setattr(core, "deidentify_file", first_file)
     app._start()
-    assert pump(app, lambda: app.b_cancel.winfo_manager() == "grid")
-    assert app.b_run.winfo_manager() == ""           # Clean replaced by Cancel
-    app._cancel()
+    try:
+        # Do not race a fast batch against a slow Tk update on a busy runner.
+        assert app.b_cancel.winfo_manager() == "grid"
+        assert app.b_run.winfo_manager() == ""
+        assert entered.wait(15), "The worker never began processing a recording"
+        app.b_cancel.invoke()
+        assert app.stop_event.is_set() and app.b_cancel.instate(["disabled"])
+    finally:
+        resume.set()
     assert pump(app, lambda: app.worker is None, timeout=15)
+    assert app._last[1].cancelled and not app._last[1].files
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
     assert app.b_run.winfo_manager() == "grid"
     final = asked[-1]
     assert "Open the folder now?" in final[0] and final[1] == "no"   # defaults to No
