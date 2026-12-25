@@ -350,3 +350,21 @@ def test_free_space_preflight_sums_destination_volume(edf_factory, monkeypatch):
 
     monkeypatch.setattr(core.shutil, "disk_usage", unavailable)
     assert len(core.run_batch(p.parent, core.Options(make_copy=True)).ok) == 2
+
+
+def test_named_revision_consistent_across_reopens(tmp_path):
+    """A file created just now must survive the scan/confirm/open sequence."""
+    import os
+    from edf_deid import storage
+    for n in range(32):
+        path = tmp_path / f"new{n}.edf"
+        path.write_bytes(b"synthetic recording")
+        with storage.open_regular(path) as source:
+            held = os.fstat(source.fileno())
+            revision = storage.Revision.capture(held, b"synthetic")
+            current = storage.Revision.capture(storage.named_stat(path), b"synthetic")
+            assert revision == current
+            revision.check(path, source, header_length=9)
+        revision.check(path)
+        with storage.source(path, revision, writable=True) as writer:
+            revision.check(path, writer, header_length=9)

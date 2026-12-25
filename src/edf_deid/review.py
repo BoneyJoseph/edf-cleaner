@@ -73,9 +73,15 @@ class FileReview(tk.Toplevel):
         sb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
         sb.grid(row=0, column=1, sticky="ns")
         tree.configure(yscrollcommand=sb.set)
-        self.detail = tk.Text(self, height=3, wrap="word", relief="flat", state="disabled",
+        panel = ttk.Frame(self)
+        panel.grid(row=2, column=0, padx=u(14), pady=u(8), sticky="ew")
+        panel.columnconfigure(0, weight=1)
+        self.detail = tk.Text(panel, height=3, wrap="word", relief="flat", state="disabled",
                               background=PALE, font="BnelSmall", width=1, takefocus=False)
-        self.detail.grid(row=2, column=0, padx=u(14), pady=u(8), sticky="ew")
+        self.detail.grid(row=0, column=0, sticky="ew")
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=self.detail.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.detail.configure(yscrollcommand=scroll.set)
         self.count = ttk.Label(self, style="Status.TLabel")
         self.count.grid(row=3, column=0, sticky="w", padx=u(14), pady=(0, u(12)))
         bar = ttk.Frame(self)

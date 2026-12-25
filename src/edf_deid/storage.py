@@ -37,6 +37,26 @@ def open_regular(path, *, writable=False):
         yield f
 
 
+def named_stat(path):
+    """Compare a name with an open file using like-for-like metadata.
+
+    Windows directory/path queries and handle queries can return different
+    metadata for an unchanged file. Use a fresh, independent handle for the
+    named path on Windows, retaining the link and file-type checks.
+    """
+    if os.name != "nt":
+        return path.lstat()
+    with open_regular(path) as named:
+        return os.fstat(named.fileno())
+
+
+def change_stamp(st):
+    # Windows 3.12 introduced st_birthtime_ns and deprecated st_ctime_ns.
+    if os.name == "nt" and hasattr(st, "st_birthtime_ns"):
+        return st.st_birthtime_ns
+    return st.st_ctime_ns
+
+
 @dataclass(frozen=True, slots=True)
 class Revision:
     device: int
@@ -49,16 +69,17 @@ class Revision:
     @classmethod
     def capture(cls, stat, header):
         return cls(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-                   hashlib.sha256(header).digest(), stat.st_ctime_ns)
+                   hashlib.sha256(header).digest(), change_stamp(stat))
 
     def check(self, path, f=None, *, header_length=0, after_write=False):
         """Check the name *and* opened handle. Re-read layout before mutation."""
         path = Path(path)
-        for st in (path.lstat(),) if f is None else (path.lstat(), os.fstat(f.fileno())):
+        named = named_stat(path)
+        for st in (named,) if f is None else (named, os.fstat(f.fileno())):
             check_regular(st, writable=f is not None and f.writable())
             if ((st.st_dev, st.st_ino, st.st_size) != (self.device, self.inode, self.size)
                     or (not after_write and (st.st_mtime_ns != self.modified
-                                             or st.st_ctime_ns != self.changed))):
+                                             or change_stamp(st) != self.changed))):
                 raise OSError("Recording changed or was replaced. Reload it before retrying.")
         if header_length:
             # An absolute seek within a buffered reader's window can replay
@@ -141,7 +162,7 @@ def temporary_sibling(destination):
             yield path, stream
     finally:
         try:
-            if os.path.samestat(path.lstat(), owner):
+            if os.path.samestat(named_stat(path), owner):
                 path.unlink()
         except FileNotFoundError:
             pass

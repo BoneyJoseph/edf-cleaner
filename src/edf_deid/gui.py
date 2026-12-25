@@ -110,6 +110,7 @@ class App(ttk.Frame):
         self._active_summary = None
         self._scanner: threading.Thread | None = None
         self._stop_open = threading.Event()
+        self._stop_scan = threading.Event()
         self.last_output_dir: Path | None = None
         self.editor = None          # open annotation editor, if any
         self._opening = False       # editor file being read in the background
@@ -147,6 +148,7 @@ class App(ttk.Frame):
         if event.widget is self:
             self.scan_token += 1
             self._stop_open.set()
+            self._stop_scan.set()
             for job in (self._scan_job, self._open_job, self._poll_job, self._drop_job):
                 if job:
                     self.after_cancel(job)
@@ -351,7 +353,8 @@ class App(ttk.Frame):
             parent=self.root, title="Select EDF recordings",
             filetypes=[("EDF files", "*.edf *.EDF")])
         if names:
-            self._use_files([*(self.sel_files or ()), *(Path(n) for n in names)])
+            selection = self.sel_files or (self.summary.files if self.summary else ())
+            self._use_files([*selection, *(Path(n) for n in names)])
 
     def _use_files(self, files: list[Path]) -> None:
         if self.worker:
@@ -441,6 +444,7 @@ class App(ttk.Frame):
     # ======================================================================
     def _schedule_scan(self) -> None:
         # Invalidate synchronously, including during the debounce interval.
+        self._stop_scan.set()
         self.scan_token += 1
         self.summary = None
         self._scan_running = False
@@ -460,6 +464,7 @@ class App(ttk.Frame):
                 return
         except tk.TclError:
             return
+        self._stop_scan.set()
         self.scan_token += 1
         token = self.scan_token
         self.summary = None
@@ -467,7 +472,7 @@ class App(ttk.Frame):
         folder = self.v_folder.get().strip()
         if self.sel_files is None and not folder:
             self._scan_message("Drop a folder or EDF files here, or choose them above."
-                               if self.dnd else "Choose a folder or add individual EDF files.")
+                               if self.dnd else "Choose a folder or select individual EDF files.")
             return
         # Keep at most one filesystem walk alive. On a slow network share
         # the OS may take a while to return from an outstanding read.
@@ -478,9 +483,10 @@ class App(ttk.Frame):
         opts = self._gather_options()
         files = tuple(self.sel_files) if self.sel_files is not None else None
 
+        self._stop_scan = threading.Event()
+        stale, messages = self._stop_scan.is_set, self.queue
+
         def work():
-            def stale():
-                return token != self.scan_token
 
             try:
                 if stale():
@@ -493,16 +499,16 @@ class App(ttk.Frame):
                     found = find_edf_files(folder, opts, should_stop=stale)
                 summary = scan(found, should_stop=stale)
                 if not stale():
-                    self.queue.put(("scan", token, summary, None))
+                    messages.put(("scan", token, summary, None))
             except Exception as e:
                 if not stale():
-                    self.queue.put(("scan", token, None, str(e) or type(e).__name__))
+                    messages.put(("scan", token, None, str(e) or type(e).__name__))
         self._scan_running = True
         try:
             self._scanner = threading.Thread(target=work, daemon=True)
             self._scanner.start()
         except RuntimeError as exc:
-            self.queue.put(("scan", token, None, str(exc)))
+            messages.put(("scan", token, None, str(exc)))
         self._ensure_polling()
 
     def _ensure_polling(self) -> None:
@@ -596,6 +602,8 @@ class App(ttk.Frame):
                 self.b_clear.state(["disabled"])
             if not self.summary or not self.summary.files:
                 self.b_review.state(["disabled"])
+            adding = self.sel_files or (self.summary and self.summary.files)
+            self.b_files.configure(text="Add files" if adding else "Select files")
             if not self._last:
                 self.b_results.state(["disabled"])
             if not self.v_copy.get():
@@ -666,10 +674,11 @@ class App(ttk.Frame):
         self.b_cancel.grid(row=0, column=5, sticky="ew")
         self._busy_note(f"Opening {path.name}…")
         result: queue.Queue = queue.Queue()
+        cancelled = self._stop_open.is_set
 
         def work():
             try:
-                result.put(("ok", AnnotationDoc.load(path, should_stop=self._stop_open.is_set)))
+                result.put(("ok", AnnotationDoc.load(path, should_stop=cancelled)))
             except CancelledError:
                 result.put(("cancelled", None))
             except (ValueError, OSError) as e:
@@ -844,15 +853,16 @@ class App(ttk.Frame):
         self._active_summary = summary
         self._last = None
         self.last_output_dir = self._output_dir()
+        messages, stop = self.queue, self.stop_event.is_set
 
         def work():
             try:
                 res = run_batch(folder, opts, files=files, reviewed=reviewed,
-                                progress=lambda i, n, name: self.queue.put(("progress", i, n, name)),
-                                should_stop=self.stop_event.is_set)
-                self.queue.put(("done", res))
+                                progress=lambda i, n, name: messages.put(("progress", i, n, name)),
+                                should_stop=stop)
+                messages.put(("done", res))
             except Exception as e:  # never leave the window stuck
-                self.queue.put(("error", str(e)))
+                messages.put(("error", str(e)))
 
         self.worker = threading.Thread(target=work, daemon=False)
         self._show_activity(True, len(files))
@@ -860,7 +870,7 @@ class App(ttk.Frame):
         try:
             self.worker.start()
         except RuntimeError as exc:
-            self.queue.put(("error", str(exc)))
+            messages.put(("error", str(exc)))
         self._ensure_polling()
 
     def _cancel(self) -> None:
@@ -953,40 +963,41 @@ class App(ttk.Frame):
 
         lines = [f"{_plural(len(ok), 'file')} {verb}."]
         if res.cancelled:
-            lines.append(f"\nStopped. {_plural(not_done, 'file')} were not changed.")
+            lines.append(f"\nStopped. Files not processed · {not_done:,}")
         kept = [f for f in ok if f.annotation_channel and not self.v_annot.get()]
         if kept:
-            lines.append(f"\n{_plural(len(kept), 'file')} have an annotation channel, "
-                         "kept unchanged. If annotations were typed by hand, check them "
-                         "for names or dates before sharing.")
+            lines.append(f"\nAnnotations kept in {_plural(len(kept), 'file')}. "
+                         "Check for names or dates before sharing.")
         removed = sum(f.annotations_removed for f in ok)
         if removed:
             lines.append(f"\n{_plural(removed, 'EDF+ annotation')} removed.")
         warned = [f for f in ok if f.warnings]
+        # Native Windows message boxes do not scroll. Keep the actionable
+        # counts here and the complete path-by-path detail in Last results.
         if warned:
-            lines.append(f"\n{_plural(len(warned), 'file')} cleaned, but:")
-            lines += [f"• {f.source.name}: {w}" for f in warned[:6] for w in f.warnings]
+            lines.append(f"{_plural(len(warned), 'file')} cleaned with warnings.")
         if bad_changed:
-            lines.append(f"\n{_plural(len(bad_changed), 'file')} failed after writing "
-                         "had started and may be partly changed. Check these files:")
-            lines += [f"• {f.source.name}: {f.error}" for f in bad_changed[:10]]
-            if len(bad_changed) > 10:
-                lines.append(f"…and {len(bad_changed) - 10:,} more")
+            lines.append(f"{_plural(len(bad_changed), 'file')} may be partly changed. "
+                         "Check against a backup before use.")
         if bad_same:
-            lines.append(f"\n{_plural(len(bad_same), 'file')} skipped and left unchanged:")
-            lines += [f"• {f.source.name}: {f.error}" for f in bad_same[:10]]
-            if len(bad_same) > 10:
-                lines.append(f"…and {len(bad_same) - 10:,} more")
+            lines.append(f"{_plural(len(bad_same), 'file')} failed. Originals left unchanged.")
+        attention = bad_changed or bad_same or warned
+        if attention:
+            first = attention[0]
+            reason = first.error or first.warnings[0]
+            excerpt = " ".join(f"{first.source.name} · {reason}".split())
+            lines.append(excerpt[:160] + ("…" if len(excerpt) > 160 else ""))
         if summary.bad:
             lines.append(f"{len(summary.bad):,} skipped during scan.")
         lines.append("See Last results for all files and warnings.")
         if self.last_output_dir is None:
-            messagebox.showinfo(APP_NAME, "\n".join(lines), parent=self.root)
+            show = messagebox.showwarning if attention or summary.bad else messagebox.showinfo
+            show(APP_NAME, "\n".join(lines), parent=self.root)
             self._schedule_scan()
             return
         lines.append("\nOpen the folder now?")
         if messagebox.askyesno(APP_NAME, "\n".join(lines), parent=self.root,
-                               icon="warning" if bad or res.cancelled else "info",
+                               icon="warning" if attention or summary.bad or res.cancelled else "info",
                                default="no"):
             if self.last_output_dir:
                 _open_in_explorer(self.last_output_dir)
@@ -1018,9 +1029,56 @@ class App(ttk.Frame):
             self.after(100, self._close_after_editor)
 
 
+def _work_area(root):
+    """Use the Windows work area so the taskbar cannot cover the commands."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+            return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 48
+
+
+def _place_window(root, app):
+    root.update_idletasks()
+    x, y, width, height = _work_area(root)
+    u = app.theme.u
+    max_w, max_h = max(1, width - u(24)), max(1, height - u(60))
+    w, h = app.winfo_reqwidth(), app.winfo_reqheight()
+    # Leave room for the progress bar that appears during a run.
+    if w > max_w or h + u(20) > max_h:
+        app.grid_forget()
+        canvas = tk.Canvas(root, highlightthickness=0, borderwidth=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        window = canvas.create_window(0, 0, window=app, anchor="nw")
+        if h + u(20) > max_h - u(22):
+            bar = ttk.Scrollbar(root, orient="vertical", command=canvas.yview)
+            bar.grid(row=0, column=1, sticky="ns")
+            canvas.configure(yscrollcommand=bar.set)
+            w += u(22)
+        if w > max_w:
+            bar = ttk.Scrollbar(root, orient="horizontal", command=canvas.xview)
+            bar.grid(row=1, column=0, sticky="ew")
+            canvas.configure(xscrollcommand=bar.set)
+            h += u(22)
+
+        def fit(event):
+            canvas.itemconfigure(window, width=max(event.width, app.winfo_reqwidth()))
+            canvas.configure(scrollregion=canvas.bbox(window))
+
+        canvas.bind("<Configure>", fit)
+        app.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox(window)))
+        w, h = min(w, max_w), min(h + u(20), max_h)
+        root.geometry(f"{w}x{h}")
+    root.minsize(w, h)
+    root.geometry(f"+{max(0, x + (width - w) // 2)}+{max(0, y + (height - h - u(60)) // 2)}")
+
+
 def main(paths=()) -> None:
     _enable_hidpi()
     root = tk.Tk()
+    root.withdraw()
     root.title(f"{APP_NAME} {__version__}")
     _set_icon(root)
     app = App(root)
@@ -1030,9 +1088,8 @@ def main(paths=()) -> None:
         else:
             app._use_files([Path(p) for p in paths])
     root.protocol("WM_DELETE_WINDOW", app.on_close)
-    root.update_idletasks()
-    root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
-    root.resizable(True, True)
+    _place_window(root, app)
+    root.deiconify()
     root.mainloop()
 
 

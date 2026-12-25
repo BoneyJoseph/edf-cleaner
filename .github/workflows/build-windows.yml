@@ -92,7 +92,25 @@ jobs:
             if ($win.Count -eq 0) { throw 'The app window did not open' }
             Start-Sleep -Seconds 3
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            # Capture only our own frame. Runner desktops can contain unrelated text.
+            Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Bounds {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct Rect { public int Left, Top, Right, Bottom; }
+            [DllImport("dwmapi.dll")]
+            public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out Rect rect, int size);
+          }
+          '@
+            $win[0].Refresh()
+            $box = [Bounds+Rect]::new()
+            $rc = [Bounds]::DwmGetWindowAttribute($win[0].MainWindowHandle, 9, [ref]$box, 16)
+            if ($rc -ne 0) { throw "No visible window bounds ($rc)" }
+            $b = [System.Drawing.Rectangle]::FromLTRB($box.Left, $box.Top, $box.Right, $box.Bottom)
+            if (-not [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Contains($b)) {
+              throw "Window outside desktop working area: $b"
+            }
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)

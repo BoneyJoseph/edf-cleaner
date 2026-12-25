@@ -653,7 +653,7 @@ class AnnotationDoc:
             owner = os.fstat(f.fileno())
         # Windows may only finalize mtime on closing the last write handle.
         try:
-            st = self.path.lstat()
+            st = storage.named_stat(self.path)
             if not os.path.samestat(st, owner) or st.st_size != h.file_size:
                 raise OSError("Recording changed.")
         except OSError as exc:
@@ -874,7 +874,7 @@ class AnnotationDoc:
                     raise AnnotationError("Verification failed. An event moved to a different record.")
                 if source_hash.digest() != target_hash.digest():
                     raise AnnotationError("Verification failed. Signal data changed.")
-                if not os.path.samestat(owner, tmp.lstat()):
+                if not os.path.samestat(owner, storage.named_stat(tmp)):
                     raise AnnotationError("Temporary file changed during verification.")
                 _checkpoint(should_stop)
                 h.revision.check(self.path, src, header_length=h.header_bytes)
@@ -890,7 +890,7 @@ class AnnotationDoc:
         # Rename changes ctime on POSIX. Validate the published identity
         # before adopting the new revision for a subsequent edit.
         try:
-            st = self.path.lstat()
+            st = storage.named_stat(self.path)
             if (not os.path.samestat(st, owner) or st.st_size != nh.file_size
                     or st.st_mtime_ns != nh.revision.modified):
                 raise OSError("Published recording changed.")

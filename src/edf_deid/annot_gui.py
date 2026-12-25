@@ -354,7 +354,7 @@ def _export_csv(doc: AnnotationDoc, rows: tuple[Annotation, ...], dst: Path, *,
             stream.flush()
             storage.sync(raw)
             owner = os.fstat(raw.fileno())
-        current = tmp.lstat()
+        current = storage.named_stat(tmp)
         if (not os.path.samestat(owner, current) or owner.st_size != current.st_size
                 or not stat.S_ISREG(current.st_mode) or current.st_nlink > 1):
             raise OSError("The temporary export changed. Retry in a private folder.")
@@ -366,7 +366,7 @@ def _export_csv(doc: AnnotationDoc, rows: tuple[Annotation, ...], dst: Path, *,
             current = dst.lstat()
             if (not os.path.samestat(prior, current) or current.st_nlink > 1
                     or current.st_size != prior.st_size or current.st_mtime_ns != prior.st_mtime_ns
-                    or current.st_ctime_ns != prior.st_ctime_ns
+                    or storage.change_stamp(current) != storage.change_stamp(prior)
                     or dst.samefile(doc.path)):
                 raise OSError("Export destination changed. Select another file.")
             os.replace(tmp, dst)

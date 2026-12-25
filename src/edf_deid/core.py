@@ -986,13 +986,13 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
                     check = _verify_result(work, h, fixed, signals,
                                            cleaner.digest.digest() if cleaner else None, full,
                                            should_stop=item.should_stop)
-                    if not os.path.samestat(owner, work.lstat()):
+                    if not os.path.samestat(owner, storage.named_stat(work)):
                         raise OSError("Temporary file changed before publication")
                     revision.check(item.path, src, header_length=h.header_bytes)
                     check.revision.check(work)
                     _checkpoint(item.should_stop)
                     storage.publish_copy(work, dst)
-                    if not os.path.samestat(owner, dst.lstat()):
+                    if not os.path.samestat(owner, storage.named_stat(dst)):
                         raise OSError("Published copy changed. Check the output folder.")
             else:
                 _overwrite(src, h, fixed, signals, scrub, full, res, item.should_stop)

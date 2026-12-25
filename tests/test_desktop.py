@@ -208,3 +208,57 @@ def test_pack_cancellation_and_private_rewrite(edf_factory):
     assert doc.save(work) == "rewrite"
     if sys.platform != "win32":
         assert p.stat().st_mode & 0o077 == 0
+
+
+def test_append_after_folder_review(app, tmp_path, edf_factory, monkeypatch):
+    first = edf_factory("first.edf")
+    select(app, tmp_path)
+    other = edf_factory("later.edf")
+    ignored = edf_factory("not-added.edf")
+    monkeypatch.setattr(gui.filedialog, "askopenfilenames", lambda **kw: [str(other)])
+    app._browse_files()
+    assert pump(app, lambda: app.summary is not None)
+    assert set(app.summary.files) == {first, other}
+    assert ignored not in app.sel_files
+
+
+@pytest.mark.parametrize("frozen,args,cli_expected", [
+    (True, [], False), (True, ["A B.edf", "C.edf"], False),
+    (False, [], False), (False, ["."], True), (True, [".", "--copy"], True),
+])
+def test_entry_points(monkeypatch, frozen, args, cli_expected):
+    import sys
+    from edf_deid import __main__ as entry
+    called = []
+    monkeypatch.setattr(sys, "argv", ["app", *args])
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(gui, "main", called.append)
+    monkeypatch.setattr(cli, "main", lambda: 7)
+    if cli_expected:
+        with pytest.raises(SystemExit) as exc:
+            entry.main()
+        assert exc.value.code == 7 and not called
+    else:
+        entry.main()
+        assert called == [args]
+
+
+def test_small_display_keeps_commands_reachable(app, root, monkeypatch):
+    monkeypatch.setattr(gui, "_work_area", lambda r: (0, 0, 760, 540))
+    old_size = root.minsize()
+    try:
+        gui._place_window(root, app)
+        root.update()
+        canvas = next(w for w in root.winfo_children() if isinstance(w, gui.tk.Canvas))
+        assert canvas.xview()[1] < 1 and canvas.yview()[1] < 1
+        canvas.yview_moveto(1)
+        canvas.xview_moveto(1)
+        root.update()
+        assert app.b_run.winfo_rooty() < root.winfo_rooty() + root.winfo_height()
+        assert app.b_run.winfo_rootx() < root.winfo_rootx() + root.winfo_width()
+    finally:
+        for w in root.winfo_children():
+            if isinstance(w, (gui.tk.Canvas, gui.ttk.Scrollbar)):
+                w.destroy()
+        root.minsize(*old_size)
+        root.geometry("")
