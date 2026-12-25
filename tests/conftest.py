@@ -8,6 +8,51 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(scope="session")
+def root():
+    """One Tk interpreter for the whole test process, as in the desktop app."""
+    import os
+    import sys
+
+    tk = pytest.importorskip("tkinter")
+    try:
+        window = tk.Tk()
+    except tk.TclError as exc:
+        if sys.platform == "win32" or os.environ.get("GITHUB_ACTIONS"):
+            raise
+        pytest.skip(f"no display ({exc})")
+    yield window
+    window.destroy()
+
+
+@pytest.fixture(autouse=True)
+def isolated_desktop_settings(request):
+    """Never read or write the user’s real preferences in desktop tests."""
+    if "root" in request.fixturenames:
+        from edf_deid import preferences
+        path = request.getfixturevalue("tmp_path") / "preferences.json"
+        request.getfixturevalue("monkeypatch").setattr(preferences, "settings_path", lambda: path)
+
+
+@pytest.fixture
+def app(root, monkeypatch):
+    from tkinter import Toplevel, messagebox
+    from edf_deid import gui
+
+    # Avoid native prompts and launching Explorer. Individual tests can override.
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesnocancel", lambda *a, **k: False)
+    monkeypatch.setattr(gui, "_open_in_explorer", lambda *a: None)
+    for name in ("showinfo", "showwarning", "showerror"):
+        monkeypatch.setattr(messagebox, name, lambda *a, **k: "ok")
+    yield gui.App(root)
+    # Include any replacement App frame created by a restart test.
+    for child in root.winfo_children():
+        if isinstance(child, (Toplevel, gui.App)):
+            child.destroy()
+    root.update()
+
+
 def _f(text, width):
     b = str(text).encode("latin-1")
     assert len(b) <= width, (text, width)

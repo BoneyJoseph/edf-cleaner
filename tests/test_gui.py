@@ -4,46 +4,6 @@ machine and under a virtual display (xvfb); skipped elsewhere."""
 import time
 from pathlib import Path
 
-import pytest
-
-tk = pytest.importorskip("tkinter")
-
-
-@pytest.fixture(scope="module")
-def root():
-    """One Tk window for all window tests, as in the real app (one root per
-    process). Only a missing display (Linux CI) is a reason to skip."""
-    import os
-    import sys
-    try:
-        r = tk.Tk()
-    except tk.TclError as e:
-        if sys.platform == "win32" or os.environ.get("GITHUB_ACTIONS"):
-            raise
-        pytest.skip(f"no display ({e})")
-    yield r
-    r.destroy()
-
-
-@pytest.fixture
-def app(root, monkeypatch):
-    # never block on a real dialog: confirm by default (tests can override)
-    from tkinter import messagebox
-    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
-    monkeypatch.setattr(messagebox, "askyesnocancel", lambda *a, **k: False)
-    for name in ("showinfo", "showwarning", "showerror"):
-        monkeypatch.setattr(messagebox, name, lambda *a, **k: "ok")
-    from edf_deid import gui
-    a = gui.App(root)
-    yield a
-    if a.editor is not None and a.editor.winfo_exists():
-        a.editor.destroy()
-    for w in root.winfo_children():          # dialogs left open by a failed test
-        if isinstance(w, tk.Toplevel):
-            w.destroy()
-    a.destroy()
-    root.update()
-
 
 def pump(app, until, timeout=10.0):
     end = time.time() + timeout
@@ -66,12 +26,15 @@ def test_button_text_follows_selection(app, tmp_path):
         make_edf(tmp_path / f"n{i}.edf", edfplus=True)
     assert str(app.b_run.cget("text")) == "Clean" and app.b_run.instate(["disabled"])
     select(app, tmp_path)
-    assert app.v_copy.get() and app.v_neutral.get()
-    assert str(app.b_run.cget("text")) == "Clean 3 files as copies"
-    app.v_copy.set(False)
-    assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files")
-    app.v_copy.set(True)
+    assert not app.v_copy.get() and app.v_neutral.get()
+    assert app.k_neutral.instate(["disabled"])
+    assert str(app.b_run.cget("text")) == "Clean 3 files"
+    app.k_copy.invoke()
     assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files as copies")
+    assert app.k_neutral.instate(["!disabled", "selected"])
+    app.k_copy.invoke()
+    assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files")
+    assert app.k_neutral.instate(["disabled"])
 
 
 def test_edfplus_options_grey_out_for_plain_edf(app, tmp_path):
@@ -111,16 +74,19 @@ def test_rejected_drop_does_not_lose_the_scan(app, tmp_path):
     (tmp_path / "notes.txt").write_text("x")
     app._on_drop(E())
     assert pump(app, lambda: app.summary is not None)
-    assert str(app.b_run.cget("text")) == "Clean 1 file as copies"
+    assert str(app.b_run.cget("text")) == "Clean 1 file"
 
 
 def test_run_and_cancel(app, tmp_path, monkeypatch):
     from tkinter import messagebox
 
     from conftest import make_edf
+    recordings = tmp_path / "recordings"
+    recordings.mkdir()
     for i in range(6):
-        make_edf(tmp_path / f"n{i}.edf")
-    select(app, tmp_path)
+        make_edf(recordings / f"n{i}.edf")
+    app.v_copy.set(True)
+    select(app, recordings)
     asked = []
     monkeypatch.setattr(messagebox, "askyesno",
                         lambda *a, **k: asked.append((a[1], k.get("default"))) or
@@ -129,7 +95,7 @@ def test_run_and_cancel(app, tmp_path, monkeypatch):
     from edf_deid import core
     orig = core.deidentify_file
     entered, resume = threading.Event(), threading.Event()
-    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    before = {p: p.read_bytes() for p in recordings.iterdir()}
 
     def first_file(item, opts):
         entered.set()
@@ -150,7 +116,7 @@ def test_run_and_cancel(app, tmp_path, monkeypatch):
         resume.set()
     assert pump(app, lambda: app.worker is None, timeout=15)
     assert app._last[1].cancelled and not app._last[1].files
-    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert {p: p.read_bytes() for p in recordings.iterdir()} == before
     assert app.b_run.winfo_manager() == "grid"
     final = asked[-1]
     assert "Open the folder now?" in final[0] and final[1] == "no"   # defaults to No
@@ -396,7 +362,6 @@ def test_selection_invalidated_during_debounce(app, tmp_path, edf_factory):
 
 def test_files_added_after_scan_are_not_selected(app, tmp_path, edf_factory):
     first = edf_factory()
-    app.v_copy.set(False)
     select(app, tmp_path)
     late = edf_factory("later.edf")
     before = late.read_bytes()

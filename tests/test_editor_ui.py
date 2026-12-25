@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 tk = pytest.importorskip("tkinter")
-from test_gui import app, open_editor, pump, root  # noqa: F401, E402
+from test_gui import open_editor, pump  # noqa: E402
 
 from edf_deid import annot_gui as ui, storage  # noqa: E402
 from edf_deid.annotations import Annotation, AnnotationDoc  # noqa: E402

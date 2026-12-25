@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from edf_deid import cli, core, gui, review
-from test_gui import app, pump, root, select  # noqa: F401
+from test_gui import pump, select
 
 
 @pytest.mark.parametrize("value", ["20250212", "2025-W07-6", "2025-02-29"])
@@ -80,11 +80,11 @@ def test_full_asset_decoding():
             assert art.convert("L").getextrema()[0] < 60 and art.convert("L").getextrema()[1] > 220
 
 
-def test_default_copy_retains_source_and_shows_results(app, tmp_path, edf_factory, monkeypatch):
+def test_opt_in_numbered_copy_retains_source_and_shows_results(app, tmp_path, edf_factory):
     p = edf_factory("original.edf", edfplus=True, annotations=[(1, "Event")])
     before = p.read_bytes()
+    app.k_copy.invoke()
     select(app, tmp_path)
-    monkeypatch.setattr(gui, "_open_in_explorer", lambda *a: None)
     app.v_annot.set(True)
     app.v_verify.set(True)
     app.v_time.set(True)
