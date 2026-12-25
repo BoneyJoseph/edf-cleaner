@@ -262,3 +262,69 @@ def test_small_display_keeps_commands_reachable(app, root, monkeypatch):
                 w.destroy()
         root.minsize(*old_size)
         root.geometry("")
+
+
+def test_cli_preview_then_numbered_copy(tmp_path, edf_factory, capsys):
+    p = edf_factory(edfplus=True, annotations=[(1, "review event")])
+    raw = p.read_bytes()
+    args = [str(tmp_path), "--copy", "--neutral-names", "--verify-all", "--clear-time"]
+    dest = tmp_path / "recording_000001_deid.edf"
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert dest.name in capsys.readouterr().out and not dest.exists()
+    assert cli.main(args) == 0
+    assert "annotations kept" in capsys.readouterr().out
+    expected = dest.read_bytes()
+    assert expected[176:184] == b"00.00.00"
+    assert cli.main(args) != 0
+    assert p.read_bytes() == raw and dest.read_bytes() == expected
+
+
+def test_cli_bad_file_blocks_overwrite_and_preview(tmp_path, edf_factory, monkeypatch):
+    p = edf_factory()
+    raw = p.read_bytes()
+    (tmp_path / "broken.edf").write_bytes(b"invalid")
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("unsafe confirmation"))
+    assert cli.main([str(tmp_path)]) == 3
+    assert cli.main([str(tmp_path), "--dry-run"]) == 3
+    assert cli.main([str(tmp_path), "--neutral-names"]) == 2
+    assert p.read_bytes() == raw
+
+
+def test_cli_interrupt_stops_safely(tmp_path, edf_factory, monkeypatch, capsys):
+    import signal
+    p = edf_factory()
+    raw = p.read_bytes()
+    old = signal.getsignal(signal.SIGINT)
+    def interrupted(*args, **kw):
+        handler = signal.getsignal(signal.SIGINT)
+        handler(signal.SIGINT, None)
+        assert kw["should_stop"]()
+        return core.BatchResult(cancelled=True)
+    monkeypatch.setattr(cli, "run_batch", interrupted)
+    assert cli.main([str(tmp_path), "--copy"]) == 130
+    assert "Cancelled" in capsys.readouterr().err
+    assert signal.getsignal(signal.SIGINT) == old
+    assert p.read_bytes() == raw
+
+
+def test_tooltip_and_keyboard_paste(app, root, monkeypatch):
+    root.update()
+    tip = gui.Tooltip(app.e_subject, lambda: "Study code", delay=1)
+    tip._schedule()
+    assert pump(app, lambda: tip._tip is not None)
+    tip._hide()
+    assert tip._tip is None and tip._job is None
+    # Inspect the real entry menu without posting a modal native popup.
+    pasted = []
+    def inspect(menu, x, y, *args):
+        assert menu.entrycget(0, "state") == "disabled"
+        assert menu.entrycget(2, "state") == "normal"
+        pasted.append(menu.entrycget(2, "label"))
+        menu.invoke(2)
+    monkeypatch.setattr(gui.tk.Menu, "tk_popup", inspect)
+    app.e_subject.bind("<<Paste>>", lambda e: app.v_subject.set("R42") or "break")
+    app.e_subject.focus_force()
+    root.update()
+    app.e_subject.event_generate("<Shift-F10>")
+    root.update()
+    assert pasted == ["Paste"] and app.v_subject.get() == "R42"

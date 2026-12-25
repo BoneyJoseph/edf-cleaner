@@ -914,9 +914,6 @@ def _overwrite(src, h, fixed, signals, scrub, full, result, should_stop):
             if storage.read_exact(src, len(original)) != original:
                 raise EDFFormatError("Annotations changed during validation")
     h.revision.check(h.path, src, header_length=h.header_bytes)
-    if scrub or full is not None:
-        _checkpoint(should_stop)
-
     _checkpoint(should_stop)
     attempted = 0
     try:
