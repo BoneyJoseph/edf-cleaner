@@ -12,8 +12,8 @@ authors = [{ name = "Boney Joseph, M.B.B.S." }]
 dependencies = ["tkinterdnd2>=0.4"]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "numpy", "pyedflib", "mne", "pillow"]
-icon = ["pillow", "numpy", "scipy"]   # only to regenerate the icon
+test = ["pytest>=8", "coverage>=7", "numpy", "pyedflib", "mne", "pillow"]
+icon = ["pillow>=10"]   # asset build only
 
 [project.scripts]
 edf-deid = "edf_deid.cli:main"

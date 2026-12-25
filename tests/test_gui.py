@@ -66,7 +66,10 @@ def test_button_text_follows_selection(app, tmp_path):
         make_edf(tmp_path / f"n{i}.edf", edfplus=True)
     assert str(app.b_run.cget("text")) == "Clean" and app.b_run.instate(["disabled"])
     select(app, tmp_path)
-    assert str(app.b_run.cget("text")) == "Clean 3 files"
+    assert app.v_copy.get() and app.v_neutral.get()
+    assert str(app.b_run.cget("text")) == "Clean 3 files as copies"
+    app.v_copy.set(False)
+    assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files")
     app.v_copy.set(True)
     assert pump(app, lambda: str(app.b_run.cget("text")) == "Clean 3 files as copies")
 
@@ -108,7 +111,7 @@ def test_rejected_drop_does_not_lose_the_scan(app, tmp_path):
     (tmp_path / "notes.txt").write_text("x")
     app._on_drop(E())
     assert pump(app, lambda: app.summary is not None)
-    assert str(app.b_run.cget("text")) == "Clean 1 file"
+    assert str(app.b_run.cget("text")) == "Clean 1 file as copies"
 
 
 def test_run_and_cancel(app, tmp_path, monkeypatch):
@@ -122,15 +125,32 @@ def test_run_and_cancel(app, tmp_path, monkeypatch):
     monkeypatch.setattr(messagebox, "askyesno",
                         lambda *a, **k: asked.append((a[1], k.get("default"))) or
                         ("Open the folder" not in a[1]))
+    import threading
     from edf_deid import core
     orig = core.deidentify_file
-    monkeypatch.setitem(core.run_batch.__globals__, "deidentify_file",
-                        lambda item, opts: (time.sleep(0.25), orig(item, opts))[1])
+    entered, resume = threading.Event(), threading.Event()
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def first_file(item, opts):
+        entered.set()
+        if not resume.wait(30):
+            raise TimeoutError("The test did not release the worker")
+        return orig(item, opts)
+
+    monkeypatch.setattr(core, "deidentify_file", first_file)
     app._start()
-    assert pump(app, lambda: app.b_cancel.winfo_manager() == "grid")
-    assert app.b_run.winfo_manager() == ""           # Clean replaced by Cancel
-    app._cancel()
+    try:
+        # Do not race a fast batch against a slow Tk update on a busy runner.
+        assert app.b_cancel.winfo_manager() == "grid"
+        assert app.b_run.winfo_manager() == ""
+        assert entered.wait(15), "The worker never began processing a recording"
+        app.b_cancel.invoke()
+        assert app.stop_event.is_set() and app.b_cancel.instate(["disabled"])
+    finally:
+        resume.set()
     assert pump(app, lambda: app.worker is None, timeout=15)
+    assert app._last[1].cancelled and not app._last[1].files
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
     assert app.b_run.winfo_manager() == "grid"
     final = asked[-1]
     assert "Open the folder now?" in final[0] and final[1] == "no"   # defaults to No
@@ -261,6 +281,7 @@ def test_closing_editor_allows_cleaning_again(app, tmp_path):
     assert app.b_run.instate(["disabled"])
     ed._close()
     assert pump(app, lambda: app.b_run.instate(["!disabled"]))
+    assert app.editor is None
 
 
 def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
@@ -271,9 +292,9 @@ def test_opening_runs_in_background_with_spinner(app, tmp_path, monkeypatch):
     import threading
     orig = annotations.AnnotationDoc.load.__func__
     gate = threading.Event()                           # hold the read until checked
-    def slow(cls, path):
+    def slow(cls, path, **kwargs):
         gate.wait(10)
-        return orig(cls, path)
+        return orig(cls, path, **kwargs)
     monkeypatch.setattr(annotations.AnnotationDoc, "load", classmethod(slow))
     app.open_editor(p)
     try:
@@ -322,9 +343,11 @@ def test_export_error_is_reported(app, tmp_path, monkeypatch):
     monkeypatch.setattr(filedialog, "asksaveasfilename",
                         lambda **k: str(tmp_path / "missing_dir" / "x.csv"))
     ed._export()
+    assert pump(app, lambda: not ed.saving)
     assert shown and "could not be exported" in shown[0]
     monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **k: str(tmp_path / "ok.csv"))
     ed._export()
+    assert pump(app, lambda: not ed.saving)
     assert "Spike" in (tmp_path / "ok.csv").read_text(encoding="utf-8-sig")
 
 
@@ -373,6 +396,7 @@ def test_selection_invalidated_during_debounce(app, tmp_path, edf_factory):
 
 def test_files_added_after_scan_are_not_selected(app, tmp_path, edf_factory):
     first = edf_factory()
+    app.v_copy.set(False)
     select(app, tmp_path)
     late = edf_factory("later.edf")
     before = late.read_bytes()
@@ -388,7 +412,7 @@ def test_reload_error_keeps_pending_edits(app, edf_factory, monkeypatch):
     editor.dirty = True
     old = editor.work
 
-    def fail(cls, path):
+    def fail(cls, path, **kwargs):
         raise OSError("read failure")
 
     monkeypatch.setattr(AnnotationDoc, "load", classmethod(fail))

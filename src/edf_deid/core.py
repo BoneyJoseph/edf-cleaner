@@ -23,13 +23,16 @@ record, reserved).
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import os
 import re
+import shutil
+import stat
 import struct
 import sys
-import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from functools import cached_property
@@ -59,6 +62,10 @@ MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
 ANNOTATION_LABELS = {"EDF Annotations"}
 EDF_EXTENSIONS = {".edf"}
 DEFAULT_COPY_SUFFIX = "_deid"
+# These limits apply only to auxiliary data, never to EEG sample counts.
+MAX_SIGNALS = 4096
+MAX_ANNOTATION_BYTES = 8 * 1024 * 1024
+MAX_RECOVERY_BYTES = 64 * 1024 * 1024
 #: EDF+ patient field is "<code> <sex> <birthdate> <name>" -> "<id> X X X"
 MAX_SUBJECT_ID_LEN = 80 - len(" X X X")
 
@@ -122,6 +129,10 @@ class EDFHeader:
     def validate_layout(self, *, allow_annotation_tail=False):
         if self.record_size <= 0 or any(n <= 0 for n in self.samples_per_record):
             raise EDFFormatError("Invalid or empty signal layout")
+        if any(self.samples_per_record[i] * 2 > MAX_ANNOTATION_BYTES
+               for i in self.annotation_signals):
+            raise EDFFormatError("An annotation channel exceeds 8 MiB in a single record")
+        duration_of(self.raw[RECORD_DURATION], event_only=len(self.annotation_signals) == self.ns)
         physical = self.complete_records + bool(self.tail)
         if self.n_records != -1 and self.n_records != physical:
             raise EDFFormatError(f"Record count mismatch. Header declares {self.n_records}, "
@@ -141,8 +152,9 @@ class EDFHeader:
     @cached_property
     def annotation_ranges(self):
         start, spans = 0, []
+        channels = set(self.annotation_signals)
         for i, n in enumerate(self.samples_per_record):
-            if i in self.annotation_signals:
+            if i in channels:
                 spans.append((start, n * 2))
             start += n * 2
         return tuple(spans)
@@ -156,7 +168,7 @@ def _ascii_field(raw: bytes, name: str) -> str:
 
 
 def _int_field(raw: bytes, name: str) -> int:
-    text = _ascii_field(raw, name).strip()
+    text = _ascii_field(raw, name).strip(" ")
     if not re.fullmatch(r"[+-]?[0-9]+", text):
         raise EDFFormatError(f"{name} field is not an integer: {text!r}")
     return int(text)
@@ -169,6 +181,8 @@ def two_digit_year(yy: int) -> int:
 def _clock(raw):
     text = raw[STARTTIME].decode("ascii", "replace").strip()
     try:
+        if not re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{2}", text):
+            raise ValueError
         hh, mm, ss = map(int, text.split("."))
         return datetime(2000, 1, 1, hh, mm, ss).time()
     except ValueError:
@@ -177,15 +191,17 @@ def _clock(raw):
 
 def _date(raw, is_edfplus):
     try:
-        day, month, yy = map(int, raw[STARTDATE].decode("ascii", "replace").strip().split("."))
-        if not 0 <= yy < 100:
+        if not re.fullmatch(rb"[0-9]{2}\.[0-9]{2}\.[0-9]{2}", raw[STARTDATE]):
             raise ValueError
+        day, month, yy = map(int, raw[STARTDATE].split(b"."))
         year = two_digit_year(yy)
         if is_edfplus:
             rec = raw[RECORDING].decode("ascii", "replace").split()
             if len(rec) >= 2 and rec[0] == "Startdate":
                 recorded = _parse_edfplus_date(rec[1])
-                if recorded and (recorded.day, recorded.month) == (day, month):
+                if recorded:
+                    if (recorded.day, recorded.month, recorded.year % 100) != (day, month, yy):
+                        raise ValueError
                     year = recorded.year
         return date(year, month, day)
     except ValueError:
@@ -199,7 +215,7 @@ def parse_start(raw: bytes, is_edfplus: bool) -> datetime:
 def read_header(path: str | os.PathLike) -> EDFHeader:
     """Read and validate an EDF/EDF+ header. Raises EDFFormatError."""
     path = Path(path)
-    with open(path, "rb") as f:
+    with storage.open_regular(path) as f:
         return _read_header(path, f)
 
 
@@ -217,8 +233,8 @@ def _read_header(path, f):
     ns = _int_field(raw[N_SIGNALS], "number of signals")
     header_bytes = _int_field(raw[HEADER_BYTES], "header size")
     n_records = _int_field(raw[N_RECORDS], "number of records")
-    if ns < 1 or ns > 4096:
-        raise EDFFormatError(f"implausible number of signals: {ns}")
+    if ns < 1 or ns > MAX_SIGNALS:
+        raise EDFFormatError(f"Expected 1 to {MAX_SIGNALS} signals, got {ns}")
     if header_bytes != FIXED_HEADER * (ns + 1):
         raise EDFFormatError(
             f"header size {header_bytes} does not match {ns} signals")
@@ -229,8 +245,16 @@ def _read_header(path, f):
         raise EDFFormatError("Incomplete signal header")
     revision = storage.Revision.capture(stat, raw + sig)
     revision.check(path, f)
-    labels = [_ascii_field(sig[16 * i:16 * (i + 1)], "signal label").strip()
+    labels = [_ascii_field(sig[16 * i:16 * (i + 1)], "signal label").strip(" ")
               for i in range(ns)]
+    for label in labels:
+        # An unrecognised variant beside a valid timing channel must not be
+        # mistaken for EEG and silently retained by "remove all".
+        canonical = re.sub(r"[^a-z]", "", label.lower())
+        if label not in ANNOTATION_LABELS and canonical.startswith(("edfannotation", "bdfannotation")):
+            raise EDFFormatError("Ambiguous annotation channel label. Check the source export.")
+        if not label.isprintable():
+            raise EDFFormatError("Signal label contains control characters")
     spr_off = ns * (16 + 80 + 8 + 8 + 8 + 8 + 8 + 80)
     spr = [_int_field(sig[spr_off + 8 * i: spr_off + 8 * (i + 1)],
                       "samples per record") for i in range(ns)]
@@ -238,7 +262,9 @@ def _read_header(path, f):
         raise EDFFormatError("negative samples-per-record value")
 
     reserved = raw[RESERVED].decode("ascii", "replace")
-    is_plus = reserved.startswith("EDF+C") or reserved.startswith("EDF+D")
+    is_plus = reserved.startswith(("EDF+C", "EDF+D"))
+    if not is_plus and reserved.lstrip().upper().startswith(("EDF+", "BDF+")):
+        raise EDFFormatError("Unrecognized EDF+ marker. Check the source export.")
 
     try:
         start, err = parse_start(raw, is_plus), None
@@ -253,11 +279,9 @@ def _read_header(path, f):
 
 def validate_subject_id(subject_id: str) -> str:
     """Return the cleaned subject ID or raise ValueError with a readable message."""
-    sid = subject_id.strip()
-    bad = sorted({c for c in sid if not (32 <= ord(c) <= 126)})
-    if bad:
-        raise ValueError("Subject ID may only contain plain ASCII characters "
-                         f"(not {' '.join(bad)!s})")
+    sid = subject_id.strip(" ")
+    if not (sid.isascii() and sid.isprintable()):
+        raise ValueError("Subject ID may only contain printable ASCII characters")
     if len(sid) > MAX_SUBJECT_ID_LEN:
         raise ValueError(f"Subject ID is longer than {MAX_SUBJECT_ID_LEN} characters")
     return sid
@@ -288,6 +312,8 @@ def build_patient_field(subject_id: str, is_edfplus: bool,
 
 
 def _parse_edfplus_date(text: str) -> date | None:
+    if not re.fullmatch(r"[0-9]{2}-[A-Za-z]{3}-[0-9]{4}", text):
+        return None
     try:
         d, m, y = text.split("-")
         return date(int(y), MONTHS.index(m.upper()) + 1, int(d))
@@ -310,13 +336,22 @@ def research_subfields(h: "EDFHeader", new_start: datetime,
     parts = h.raw[PATIENT].decode("ascii", "replace").split()
     if keep_sex and len(parts) > 1 and parts[1].upper() in ("M", "F"):
         sex = parts[1].upper()
-    if keep_age and len(parts) > 2 and h.start is not None:
+    if keep_age and len(parts) > 2:
+        try:
+            # A damaged clock need not discard an independently valid date.
+            day = _date(h.raw, h.is_edfplus)
+        except ValueError:
+            return sex, birth
         bd = _parse_edfplus_date(parts[2])
-        if bd is not None and bd <= h.start.date():
-            age = age_on(bd, h.start.date())
-            if age <= MAX_EXACT_AGE and new_start.date() != h.start.date():
+        if bd is not None and bd <= day:
+            age = age_on(bd, day)
+            if age <= MAX_EXACT_AGE and new_start.date() != day:
                 try:
-                    birth = edfplus_date(bd + (new_start.date() - h.start.date()))
+                    shifted = bd + (new_start.date() - day)
+                    # A leap-day difference can cross a birthday. Never emit
+                    # an apparent age of 90+ under the research option.
+                    if age_on(shifted, new_start.date()) <= MAX_EXACT_AGE:
+                        birth = edfplus_date(shifted)
                 except (OverflowError, ValueError):
                     birth = "X"
     return sex, birth
@@ -336,14 +371,12 @@ def check_year(d: date | datetime) -> None:
 
 # --- annotations (EDF+ TALs) ------------------------------------------------
 
+_TAL_TEXT = re.compile(rb"\x14([^\x14\x00]+)")
+
+
 def _count_tal_texts(block: bytes) -> int:
-    n = 0
-    for tal in block.rstrip(b"\x00").split(b"\x00"):
-        if not tal:
-            continue
-        parts = tal.split(b"\x14")
-        n += sum(1 for p in parts[1:] if p.strip())
-    return n
+    # Delimiter-dense corrupt blocks must not allocate millions of list entries.
+    return sum(1 for value in _TAL_TEXT.finditer(block) if value[1].strip())
 
 
 CHUNK_BYTES = 8 * 1024 * 1024
@@ -417,22 +450,25 @@ class _Scrub:
         return clean
 
 
-def _annotation_pass(h: EDFHeader, scrub: bool, *, stream=None, patch_log=None):
+def _annotation_pass(h: EDFHeader, scrub: bool, *, stream=None, patch_log=None, should_stop=None):
     """Public diagnostic form returns patches. Production streams into a bounded log."""
     h.validate_layout(allow_annotation_tail=True)
     if stream is None:
-        with open(h.path, "rb") as f:
+        with storage.source(h.path, h.revision) as f:
             h.revision.check(h.path, f, header_length=h.header_bytes)
-            result = _annotation_pass(h, scrub, stream=f, patch_log=patch_log)
+            result = _annotation_pass(h, scrub, stream=f, patch_log=patch_log, should_stop=should_stop)
             h.revision.check(h.path, f)
             return result
     cleaner = _Scrub(h) if scrub and h.annotation_signals else None
     count, patches = 0, []
     for off, first, old in annotation_blocks(h, stream):
+        _checkpoint(should_stop)
         if cleaner is None:
             count += _count_tal_texts(old)
             continue
         new = cleaner.process(off, first, old)
+        if patch_log is not None:
+            patch_log.original_annotations.update(old)
         if new != old:
             if patch_log is None:
                 patches.append((off, new))
@@ -448,35 +484,70 @@ def count_annotations(h: EDFHeader) -> int:
 
 
 class _Patches:
-    """Store sanitized bytes and source hashes only. Bound RAM on dense files."""
-    prefix = struct.Struct("<QI32s")
+    """Bounded, compressed rollback journal. Never spill original PHI to disk.
+
+    Only ranges that will be written are recorded. Keep both versions so an
+    incomplete write can be undone while we still hold the original handle.
+    """
+    prefix = struct.Struct("<QI")
     digest = None
 
-    def __init__(self, stream):
-        self.stream = stream
+    def __init__(self):
+        self.original_annotations = hashlib.sha256()
+        self.stream = io.BytesIO()
+        self.writer = gzip.GzipFile(fileobj=self.stream, mode="wb", compresslevel=1)
+
+    def _check_size(self):
+        if self.stream.tell() > MAX_RECOVERY_BYTES:
+            raise EDFFormatError("Too much data for safe in-place recovery. Create a copy instead.")
 
     def append(self, offset, old, new):
-        self.stream.write(self.prefix.pack(offset, len(new), hashlib.sha256(old).digest()))
-        self.stream.write(new)
+        if len(new) != len(old):
+            raise EDFFormatError("In-place changes must preserve field lengths")
+        self.writer.write(self.prefix.pack(offset, len(new)))
+        self.writer.write(old)
+        self.writer.write(new)
+        self._check_size()
+
+    def finish(self):
+        self.writer.close()
+        self._check_size()
 
     def __iter__(self):
         self.stream.seek(0)
-        while info := self.stream.read(self.prefix.size):
-            offset, size, digest = self.prefix.unpack(info)
-            yield offset, digest, storage.read_exact(self.stream, size)
+        with gzip.GzipFile(fileobj=self.stream, mode="rb") as records:
+            while info := records.read(self.prefix.size):
+                offset, size = self.prefix.unpack(info)
+                yield offset, storage.read_exact(records, size), storage.read_exact(records, size)
+
+    def restore(self, f, attempted):
+        for i, (off, old, _) in enumerate(self):
+            if i >= attempted:
+                break
+            f.seek(off)
+            storage.write_exact(f, old)
+        storage.sync(f)
+        for i, (off, old, _) in enumerate(self):
+            if i >= attempted:
+                break
+            f.seek(off)
+            if storage.read_exact(f, len(old)) != old:
+                raise OSError("Restored bytes differ from the original")
 
 
-def _verify_annotations(h, expected):
+def _verify_annotations(h, expected, should_stop=None):
     # Hash *all* physical annotation ranges, including originally empty ones.
     actual = hashlib.sha256()
-    with open(h.path, "rb") as f:
+    with storage.open_regular(h.path) as f:
         for _, _, data in annotation_blocks(h, f):
+            _checkpoint(should_stop)
             actual.update(data)
     if actual.digest() != expected:
         raise EDFFormatError("Annotation verification failed. Do not share this file.")
 
 
-def _stream_body(h, src, *, dst=None, cleaner=None, digest=None, signal_only=False):
+def _stream_body(h, src, *, dst=None, cleaner=None, digest=None, signal_only=False,
+                 should_stop=None, annotation_digest=None):
     """Copy and/or hash in bounded chunks, inserting only sanitized annotation data."""
     src.seek(h.header_bytes)
     pos = h.header_bytes
@@ -484,6 +555,7 @@ def _stream_body(h, src, *, dst=None, cleaner=None, digest=None, signal_only=Fal
     def transfer(end):
         nonlocal pos
         while pos < end:
+            _checkpoint(should_stop)
             chunk = storage.read_exact(src, min(CHUNK_BYTES, end - pos))
             if digest is not None:
                 digest.update(chunk)
@@ -494,8 +566,11 @@ def _stream_body(h, src, *, dst=None, cleaner=None, digest=None, signal_only=Fal
     if cleaner or signal_only:
         for off, size, first, _ in _annotation_spans(h):
             transfer(off)
+            _checkpoint(should_stop)
             old = storage.read_exact(src, size)
             pos += size
+            if annotation_digest is not None:
+                annotation_digest.update(old)
             if cleaner:
                 clean = cleaner.process(off, first, old)
                 storage.write_exact(dst, clean)
@@ -539,6 +614,7 @@ class PlanItem:
     warnings: list[str] = field(default_factory=list)
     new_start: datetime | None = None
     error: str | None = None
+    should_stop: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -575,16 +651,43 @@ def output_path_for(src: Path, opts: Options) -> Path:
     return src.with_name(f"{src.stem}{opts.copy_suffix}{src.suffix}")
 
 
-def find_edf_files(folder: str | os.PathLike, opts: Options) -> list[Path]:
-    folder = Path(folder)
-    it = folder.rglob("*") if opts.recursive else folder.iterdir()
-    files = []
-    for p in it:
-        if p.suffix.lower() not in EDF_EXTENSIONS or not p.is_file():
-            continue
-        if opts.make_copy and p.stem.casefold().endswith(opts.copy_suffix.casefold()):
-            continue  # don't de-identify our own earlier copies again
-        files.append(p)
+class _Cancelled(InterruptedError):
+    pass
+
+
+def _checkpoint(should_stop):
+    if should_stop and should_stop():
+        raise _Cancelled("Cancelled")
+
+
+def _junction(entry):
+    status = entry.stat(follow_symlinks=False)
+    return getattr(status, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def find_edf_files(folder: str | os.PathLike, opts: Options, *, should_stop=None) -> list[Path]:
+    """Scan without following child directory links or hiding directory errors."""
+    directories, files = [Path(folder)], []
+    suffix = opts.copy_suffix.casefold() if opts.make_copy else ""
+    while directories:
+        _checkpoint(should_stop)
+        directory = directories.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                _checkpoint(should_stop)
+                if opts.recursive and entry.is_dir(follow_symlinks=False):
+                    # On Windows junctions are directories, even with nofollow.
+                    if os.name != "nt" or not _junction(entry):
+                        directories.append(Path(entry.path))
+                    continue
+                p = Path(entry.path)
+                if p.suffix.lower() not in EDF_EXTENSIONS or entry.is_dir(follow_symlinks=False):
+                    continue
+                if suffix and p.stem.casefold().endswith(suffix):
+                    continue
+                # Include broken links and special files so scan can report
+                # the rejection instead of silently omitting an input.
+                files.append(p)
     return sorted(files)
 
 
@@ -596,20 +699,31 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
         raise ValueError("Unknown date mode")
     if opts.neutral_names and not opts.make_copy:
         raise ValueError("Neutral names require copy mode.")
-    if opts.make_copy and (not opts.copy_suffix or any(c in opts.copy_suffix for c in "/\\:")):
+    if opts.make_copy and (not opts.copy_suffix.strip() or not opts.copy_suffix.isprintable()
+                           or any(c in opts.copy_suffix for c in '/\\:<>"|?*')):
         raise ValueError("Invalid copy suffix")
     items, inputs, destinations, dates = [], set(), set(), {}
+    # One capacity query per volume, even for thousands of files on a share.
+    volumes = {}
+    parents = {}
     for n, p in enumerate(files, 1):
         if should_stop and should_stop():
             return items, "Cancelled"
         p = Path(p)
-        item = PlanItem(p)
+        item = PlanItem(p, should_stop=should_stop)
         items.append(item)
         if opts.make_copy:
             dst = (p.with_name(f"recording_{n:06d}{opts.copy_suffix}.edf")
                    if opts.neutral_names else output_path_for(p, opts))
             item.destination = dst
-            key = str(dst.resolve()).casefold()
+            # Resolve only the parent: following an existing destination can
+            # otherwise lose the collision or fail on a dangling symlink loop.
+            if dst.parent not in parents:
+                try:
+                    parents[dst.parent] = dst.parent.resolve()
+                except (OSError, RuntimeError) as exc:
+                    return items, f"Cannot resolve output folder for {p.name} ({exc})"
+            key = str(parents[dst.parent] / dst.name).casefold()
             if key in destinations or os.path.lexists(dst):
                 return items, f"Output already exists or collides with another file: {dst.name}"
             destinations.add(key)
@@ -623,13 +737,17 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
             if h.tail:
                 item.warnings.append("Incomplete final annotation block. All present bytes "
                                      "will be checked. Review this recording separately.")
-            if not opts.make_copy and p.is_symlink():
-                raise EDFFormatError("Select the recording directly to overwrite it")
+            if not opts.make_copy:
+                storage.check_regular(p.lstat(), writable=True)
             identity = (h.revision.device, h.revision.inode) if h.revision.inode else p.resolve()
             if identity in inputs:
                 return items, f"Duplicate input or file alias: {p.name}"
             inputs.add(identity)
             item.header = HeaderSummary(h.raw, h.is_edfplus, h.start, h.revision)
+            if opts.make_copy:
+                volume = (h.revision.device, parents[p.parent].anchor.casefold())
+                sample, needed = volumes.get(volume, (p.parent, 0))
+                volumes[volume] = sample, needed + h.file_size
         except (ValueError, OSError) as e:
             if reviewed is not None or opts.date_mode == "shift":
                 return items, f"File unavailable or unreadable: {p.name} ({e})"
@@ -641,6 +759,18 @@ def plan(files: list[Path], opts: Options, *, should_stop=None, reviewed=None):
             if opts.date_mode == "shift":
                 return items, f"Shift needs every original date. Date unreadable in {p.name}"
             item.warnings.append("Unreadable date replaced with the target date.")
+    for folder, needed in volumes.values():
+        if should_stop and should_stop():
+            return items, "Cancelled"
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            # Some shares do not report free space. A failed staged write
+            # still never publishes a partial output.
+            continue
+        if free < needed:
+            return items, (f"Insufficient space for copies on the volume containing {folder}. "
+                           f"Need {needed:,} bytes, {free:,} available.")
     delta = opts.target_date - min(dates.values()) if dates and opts.date_mode == "shift" else None
     for item in items:
         if item.error:
@@ -686,7 +816,8 @@ def new_header_block(h: EDFHeader, new_start: datetime, opts: Options) -> bytes:
     block[STARTTIME] = f"{s.hour:02d}.{s.minute:02d}.{s.second:02d}".encode()
     # (only the date really changes: new_start keeps the original time of day
     # unless the CLI's --clear-time was used; an unreadable time becomes 00.00.00)
-    assert len(block) == FIXED_HEADER
+    if len(block) != FIXED_HEADER:
+        raise EDFFormatError("Fixed header length changed")
     return bytes(block)
 
 
@@ -696,7 +827,8 @@ def new_signal_header(h: EDFHeader) -> bytes:
     are copied byte for byte."""
     keep = h.signal_reserved_offset - FIXED_HEADER
     out = h.signal_raw[:keep] + b" " * (32 * h.ns)
-    assert len(out) == len(h.signal_raw)
+    if len(out) != len(h.signal_raw):
+        raise EDFFormatError("Signal header length changed")
     return out
 
 
@@ -704,69 +836,126 @@ def _annotation_patches(h: EDFHeader) -> list[tuple[int, bytes]]:
     return _annotation_pass(h, scrub=True)[1] if h.annotation_signals else []
 
 
-def stamp_file_times(path: Path, when: float | None = None) -> None:
-    """Set modified/accessed (and on Windows, created) time to `when`
-    (default: now), so files show when they were de-identified rather than
-    when they were recorded."""
-    os.utime(path, None if when is None else (when, when))
-    if sys.platform == "win32":
-        _set_windows_creation_time(path, when)
+def stamp_file_times(path: Path, when: float | None = None, *, stream=None) -> None:
+    """Reset timestamps on an open handle. Never follow a replaced output path."""
+    if stream is None:
+        with storage.open_regular(path, writable=True) as f:
+            stamp_file_times(path, when, stream=f)
+        return
+    if sys.platform != "win32":
+        os.utime(stream.fileno(), None if when is None else (when, when))
+        return
 
-
-def _set_windows_creation_time(path: Path, when: float | None) -> None:
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.HANDLE]
-    k32.CreateFileW.restype = wintypes.HANDLE
     pft = ctypes.POINTER(wintypes.FILETIME)
     k32.SetFileTime.argtypes = [wintypes.HANDLE, pft, pft, pft]
     k32.SetFileTime.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-
-    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING = 0x100, 3
-    SHARE_ALL = 0x1 | 0x2 | 0x4
-    h = k32.CreateFileW(str(path), FILE_WRITE_ATTRIBUTES, SHARE_ALL, None,
-                        OPEN_EXISTING, 0, None)
-    if h in (None, wintypes.HANDLE(-1).value):
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    ft = wintypes.FILETIME()
+    if when is None:
+        k32.GetSystemTimeAsFileTime(ctypes.byref(ft))
+    else:
+        v = int((when + 11644473600) * 10_000_000)
+        ft.dwLowDateTime, ft.dwHighDateTime = v & 0xFFFFFFFF, v >> 32
+    if not k32.SetFileTime(handle, ctypes.byref(ft), ctypes.byref(ft), ctypes.byref(ft)):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _stamp_or_warn(path, stream, result):
     try:
-        ft = wintypes.FILETIME()
-        if when is None:
-            k32.GetSystemTimeAsFileTime(ctypes.byref(ft))
-        else:  # Unix seconds -> 100 ns intervals since 1601-01-01
-            v = int((when + 11644473600) * 10_000_000)
-            ft.dwLowDateTime, ft.dwHighDateTime = v & 0xFFFFFFFF, v >> 32
-        if not k32.SetFileTime(h, ctypes.byref(ft), ctypes.byref(ft), ctypes.byref(ft)):
-            raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        k32.CloseHandle(h)
+        stamp_file_times(path, stream=stream)
+    except (OSError, ValueError, TypeError, NotImplementedError) as e:
+        result.warnings.append(f"could not reset file dates: {e}")
 
 
-def _verify_result(path, h, fixed, signals, annotations, full, signal_only=False):
+def _verify_result(path, h, fixed, signals, annotations, full, signal_only=False, should_stop=None):
     check = read_header(path)
     if (check.file_size != h.file_size or check.raw != fixed
             or check.signal_raw != signals):
         raise EDFFormatError("Verification failed. File size or headers differ.")
-    if annotations is not None:
-        _verify_annotations(check, annotations)
     if full is not None:
+        # A full copy digest includes sanitized annotation bytes already.
+        # For in-place removal hash both domains in one sequential pass.
         actual = hashlib.sha256()
-        with open(path, "rb") as out:
-            _stream_body(check, out, digest=actual, signal_only=signal_only)
+        ann_hash = hashlib.sha256() if signal_only else None
+        with storage.open_regular(path) as out:
+            _stream_body(check, out, digest=actual, signal_only=signal_only,
+                         annotation_digest=ann_hash, should_stop=should_stop)
         if actual.digest() != full.digest():
             raise EDFFormatError("Verification failed. Data records differ.")
+        if ann_hash is not None and ann_hash.digest() != annotations:
+            raise EDFFormatError("Annotation verification failed. Do not share this file.")
+    elif annotations is not None:
+        _verify_annotations(check, annotations, should_stop)
     check.revision.check(path)
     return check
 
 
+def _overwrite(src, h, fixed, signals, scrub, full, result, should_stop):
+    patches = _Patches()
+    if signals == h.signal_raw:
+        patches.append(0, h.raw, fixed)
+    else:
+        patches.append(0, h.raw + h.signal_raw, fixed + signals)
+    if scrub:
+        result.annotations_found, _ = _annotation_pass(
+            h, True, stream=src, patch_log=patches, should_stop=should_stop)
+    patches.finish()
+    if full is not None:
+        _stream_body(h, src, digest=full, signal_only=scrub, should_stop=should_stop)
+    for off, original, _ in patches:
+        if off:
+            _checkpoint(should_stop)
+            src.seek(off)
+            if storage.read_exact(src, len(original)) != original:
+                raise EDFFormatError("Annotations changed during validation")
+    h.revision.check(h.path, src, header_length=h.header_bytes)
+    _checkpoint(should_stop)
+    attempted = 0
+    try:
+        for off, _, data in patches:
+            src.seek(off)
+            attempted += 1  # include a short write, even if it raises
+            storage.write_exact(src, data)
+        storage.sync(src)
+        h.revision.check(h.path, src, after_write=True)
+        _verify_result(h.path, h, fixed, signals, patches.digest, full, signal_only=scrub)
+        h.revision.check(h.path, src, after_write=True)
+    except BaseException as error:
+        try:
+            h.revision.check(h.path, src, after_write=True)
+            patches.restore(src, attempted)
+            # Corruption can be outside the edited ranges. Do not report a
+            # clean recovery unless the original verification scope agrees.
+            h.revision.check(h.path, src, after_write=True, header_length=h.header_bytes)
+            if full is not None:
+                restored = hashlib.sha256()
+                _stream_body(h, src, digest=restored, signal_only=scrub)
+                if restored.digest() != full.digest():
+                    raise EDFFormatError("Original sample verification failed")
+            if scrub:
+                _verify_annotations(h, patches.original_annotations.digest())
+            h.revision.check(h.path, src, after_write=True)
+        except BaseException as recovery:
+            raise WriteFailure(f"{error}. Recovery failed: {recovery}. Check the backup.", True) from error
+        if not isinstance(error, Exception):
+            raise
+        raise WriteFailure(f"{error}. Restored the original edited ranges.", False) from error
+    _stamp_or_warn(h.path, src, result)
+
+
 def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
     res = FileResult(item.path, warnings=list(item.warnings))
+    if item.error or item.header is None or item.new_start is None:
+        raise WriteFailure("A validated file plan is required", False)
+    if opts.make_copy != (item.destination is not None):
+        raise WriteFailure("Output mode changed since planning. Scan again.", False)
     revision = item.header.revision
-    dst = item.destination or output_path_for(item.path, opts)
+    dst = item.destination or item.path
     written = False
     try:
         with storage.source(item.path, revision, writable=not opts.make_copy) as src:
@@ -783,50 +972,34 @@ def deidentify_file(item: PlanItem, opts: Options) -> FileResult:
                 cleaner = _Scrub(h) if scrub else None
                 with storage.temporary_sibling(dst) as (work, target):
                     storage.write_exact(target, fixed + signals)
-                    _stream_body(h, src, dst=target, cleaner=cleaner, digest=full)
+                    _stream_body(h, src, dst=target, cleaner=cleaner, digest=full,
+                                 should_stop=item.should_stop)
                     storage.sync(target)
+                    _stamp_or_warn(work, target, res)
                     owner = os.fstat(target.fileno())
                     target.close()
                     if cleaner:
                         res.annotations_found = cleaner.count
                     check = _verify_result(work, h, fixed, signals,
-                                           cleaner.digest.digest() if cleaner else None, full)
-                    if not os.path.samestat(owner, work.lstat()):
+                                           cleaner.digest.digest() if cleaner else None, full,
+                                           should_stop=item.should_stop)
+                    if not os.path.samestat(owner, storage.named_stat(work)):
                         raise OSError("Temporary file changed before publication")
                     revision.check(item.path, src, header_length=h.header_bytes)
                     check.revision.check(work)
+                    _checkpoint(item.should_stop)
                     storage.publish_copy(work, dst)
+                    if not os.path.samestat(owner, storage.named_stat(dst)):
+                        raise OSError("Published copy changed. Check the output folder.")
             else:
-                with tempfile.SpooledTemporaryFile(max_size=CHUNK_BYTES, dir=item.path.parent) as log:
-                    patches = _Patches(log)
-                    if scrub:
-                        res.annotations_found, _ = _annotation_pass(
-                            h, True, stream=src, patch_log=patches)
-                    if full is not None:
-                        _stream_body(h, src, digest=full, signal_only=scrub)
-                    for off, digest, data in patches:
-                        src.seek(off)
-                        if hashlib.sha256(storage.read_exact(src, len(data))).digest() != digest:
-                            raise EDFFormatError("Annotations changed during validation")
-                    revision.check(item.path, src, header_length=h.header_bytes)
-                    src.seek(0)
-                    written = True
-                    storage.write_exact(src, fixed if signals == h.signal_raw else fixed + signals)
-                    for off, _, data in patches:
-                        src.seek(off)
-                        storage.write_exact(src, data)
-                    storage.sync(src)
-                    revision.check(item.path, src, after_write=True)
-                    _verify_result(dst, h, fixed, signals, patches.digest, full, signal_only=scrub)
-                    revision.check(item.path, src, after_write=True)
+                _overwrite(src, h, fixed, signals, scrub, full, res, item.should_stop)
+                written = True
+    except (_Cancelled, WriteFailure):
+        raise
     except Exception as e:
         raise WriteFailure(str(e), original_changed=written) from e
     res.annotations_removed = res.annotations_found
     res.output = dst
-    try:
-        stamp_file_times(dst)
-    except OSError as e:
-        res.warnings.append(f"could not reset file dates: {e}")
     return res
 
 
@@ -849,8 +1022,8 @@ class ScanSummary:
 
 
 def scan(files: list[Path], should_stop: Callable[[], bool] | None = None) -> ScanSummary:
-    out = ScanSummary(files=list(files))
-    for p in files:
+    out = ScanSummary(files=[Path(p) for p in files])
+    for p in out.files:
         if should_stop and should_stop():
             break
         try:
@@ -874,10 +1047,16 @@ def run_batch(folder: str | os.PathLike, opts: Options,
               files: list[Path] | None = None,
               should_stop: Callable[[], bool] | None = None,
               reviewed: dict[Path, storage.Revision] | None = None) -> BatchResult:
-    """De-identify every file. `should_stop` is checked *between* files, so a
-    cancel never leaves a file half-written."""
+    """Cancel safely during discovery, preflight or copying. Finish any
+    in-place write and verification once modifications start."""
+    # Keep callbacks and the caller from modifying options on a running batch.
+    opts = replace(opts)
     validate_subject_id(opts.subject_id)
-    files = find_edf_files(folder, opts) if files is None else files
+    if files is None:
+        try:
+            files = find_edf_files(folder, opts, should_stop=should_stop)
+        except _Cancelled:
+            return BatchResult(cancelled=True)
     items, abort = plan(files, opts, should_stop=should_stop, reviewed=reviewed)
     result = BatchResult(total=len(files))
     if abort == "Cancelled":
@@ -898,7 +1077,10 @@ def run_batch(folder: str | os.PathLike, opts: Options,
             continue
         try:
             result.files.append(deidentify_file(item, opts))
-        except WriteFailure as e:   # report and keep going with the other files
+        except _Cancelled:
+            result.cancelled = True
+            break
+        except WriteFailure as e:
             result.files.append(FileResult(item.path, error=str(e),
                                            changed=e.original_changed))
         except Exception as e:      # failed before anything was written

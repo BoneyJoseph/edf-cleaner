@@ -4,10 +4,57 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def check_regular(st, *, writable=False):
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Select a regular recording directly. Links and special files are excluded.")
+    if writable and st.st_nlink > 1:
+        raise OSError("This file has multiple hard links. Create a copy to avoid changing aliases.")
+
+
+@contextmanager
+def open_regular(path, *, writable=False):
+    """Reject links/devices before open and check the handle after opening.
+
+    On POSIX also reject final symlink swaps and avoid blocking on a FIFO
+    substituted between lstat and open. Keep network/cloud files usable.
+    """
+    path = Path(path)
+    check_regular(path.lstat(), writable=writable)
+
+    def opener(name, flags):
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        return os.open(name, flags)
+
+    with open(path, "r+b" if writable else "rb", opener=opener) as f:
+        check_regular(os.fstat(f.fileno()), writable=writable)
+        yield f
+
+
+def named_stat(path):
+    """Compare a name with an open file using like-for-like metadata.
+
+    Windows directory/path queries and handle queries can return different
+    metadata for an unchanged file. Use a fresh, independent handle for the
+    named path on Windows, retaining the link and file-type checks.
+    """
+    if os.name != "nt":
+        return path.lstat()
+    with open_regular(path) as named:
+        return os.fstat(named.fileno())
+
+
+def change_stamp(st):
+    # Windows 3.12 introduced st_birthtime_ns and deprecated st_ctime_ns.
+    if os.name == "nt" and hasattr(st, "st_birthtime_ns"):
+        return st.st_birthtime_ns
+    return st.st_ctime_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,19 +64,27 @@ class Revision:
     size: int
     modified: int
     header_hash: bytes
+    changed: int
 
     @classmethod
     def capture(cls, stat, header):
         return cls(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-                   hashlib.sha256(header).digest())
+                   hashlib.sha256(header).digest(), change_stamp(stat))
 
     def check(self, path, f=None, *, header_length=0, after_write=False):
         """Check the name *and* opened handle. Re-read layout before mutation."""
-        for st in (path.stat(),) if f is None else (path.stat(), os.fstat(f.fileno())):
+        path = Path(path)
+        named = named_stat(path)
+        for st in (named,) if f is None else (named, os.fstat(f.fileno())):
+            check_regular(st, writable=f is not None and f.writable())
             if ((st.st_dev, st.st_ino, st.st_size) != (self.device, self.inode, self.size)
-                    or (not after_write and st.st_mtime_ns != self.modified)):
+                    or (not after_write and (st.st_mtime_ns != self.modified
+                                             or change_stamp(st) != self.changed))):
                 raise OSError("Recording changed or was replaced. Reload it before retrying.")
         if header_length:
+            # An absolute seek within a buffered reader's window can replay
+            # stale bytes, especially when mtime granularity is coarse.
+            f.seek(0, os.SEEK_END)
             f.seek(0)
             if hashlib.sha256(read_exact(f, header_length)).digest() != self.header_hash:
                 raise OSError("The recording header changed. Reload the file.")
@@ -82,9 +137,7 @@ def source(path, revision, *, writable=False):
     A Windows byte-range lock beyond the data avoids denying our read-back
     handle access to the header. Readers of a copy need only a shared lock.
     """
-    if writable and path.is_symlink():
-        raise OSError("Select the actual recording, not a symbolic link.")
-    with open(path, "r+b" if writable else "rb") as f:
+    with open_regular(path, writable=writable) as f:
         try:
             if os.name == "nt":
                 _windows_lock(f, writable)
@@ -109,7 +162,7 @@ def temporary_sibling(destination):
             yield path, stream
     finally:
         try:
-            if os.path.samestat(path.lstat(), owner):
+            if os.path.samestat(named_stat(path), owner):
                 path.unlink()
         except FileNotFoundError:
             pass

@@ -1,9 +1,4 @@
-"""'bnel' ttk theme: the BNEL Dicom Cleaner look (light, sage accent).
-
-Colours and shapes follow BNEL Dicom Cleaner's Theme.java. Rounded controls
-are image elements (packaging/theme/make_theme.py renders them for 100, 125,
-150 and 200 % display scaling; the closest set is used).
-"""
+"""Pearl white ttk controls with high-contrast ink and blue selection states."""
 
 from __future__ import annotations
 
@@ -13,12 +8,12 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import ttk
 
-INK, MUTED = "#202420", "#596159"
-ACCENT = "#5C7564"
-BORDER, PALE, SURFACE = "#E3E4E1", "#F4F4F3", "#FFFFFF"
-SELECTION, WARNING = "#E1E8E1", "#805D24"
-DISABLED_TEXT = "#8A9089"
-ERROR = "#C62828"
+INK, MUTED = "#192737", "#526679"
+ACCENT = "#125E82"
+BORDER, PALE, SURFACE = "#D9E2EA", "#F6F8FB", "#FFFFFF"
+SELECTION, WARNING = "#D8ECFB", "#865015"
+DISABLED_TEXT = "#728292"
+ERROR = "#B32732"
 
 THEME_DIR = Path(__file__).resolve().parent / "assets" / "theme"
 SCALES = {1.0: "100", 1.25: "125", 1.5: "150", 2.0: "200"}
@@ -27,7 +22,9 @@ SCALES = {1.0: "100", 1.25: "125", 1.5: "150", 2.0: "200"}
 class Theme:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.factor = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.factor = max(1.0, min(root.winfo_fpixels("1i") / 96.0,
+                                   root.winfo_screenwidth() / 900,
+                                   root.winfo_screenheight() / 710))
         nearest = min(SCALES, key=lambda s: abs(s - self.factor))
         self.dir = THEME_DIR / SCALES[nearest]
         # images live as long as the window: the theme's elements refer to them
@@ -58,21 +55,21 @@ class Theme:
 
         def mk(name, family, px, weight="normal"):
             try:
-                f = tkfont.nametofont(name)
+                f = tkfont.nametofont(name, root=self.root)
                 f.configure(family=family, size=-self.u(px), weight=weight)
             except tk.TclError:
                 f = tkfont.Font(root=self.root, name=name, family=family, size=-self.u(px),
                                 weight=weight)
             return f
 
-        self.f_body = mk("BnelBody", body, 13)
+        self.f_body = mk("BnelBody", body, 14)
         self.f_small = mk("BnelSmall", body, 12)
-        self.f_tiny = mk("BnelTiny", body, 11)
-        self.f_heading = mk("BnelHeading", semi, 14, semi_weight)
-        self.f_title = mk("BnelTitle", semi, 16, semi_weight)
+        self.f_tiny = mk("BnelTiny", body, 12)
+        self.f_heading = mk("BnelHeading", semi, 15, semi_weight)
+        self.f_title = mk("BnelTitle", semi, 19, semi_weight)
         self.f_label = mk("BnelLabel", semi, 13, semi_weight)
         for n in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
-            tkfont.nametofont(n).configure(family=body, size=-self.u(13))
+            tkfont.nametofont(n, root=self.root).configure(family=body, size=-self.u(14))
 
     # --- theme ---------------------------------------------------------------------
     def _install(self) -> None:
@@ -82,6 +79,7 @@ class Theme:
             s.theme_use("bnel")
             self.root.configure(background=PALE)
             return
+        self._entry_menu()
         s.theme_create("bnel", parent="clam")
         s.theme_use("bnel")
         self.root.configure(background=PALE)
@@ -103,6 +101,8 @@ class Theme:
         s.configure("Title.TLabel", background=PALE, font="BnelTitle")
         s.configure("Status.TLabel", background=PALE, foreground=MUTED, font="BnelSmall")
         s.configure("Credit.TLabel", background=PALE, foreground=MUTED, font="BnelTiny")
+        s.configure("Warning.TLabel", background=SURFACE, foreground=WARNING, font="BnelLabel")
+        s.configure("Summary.TLabel", background=SURFACE, foreground=ACCENT, font="BnelLabel")
         s.configure("Card.TLabel", background=SURFACE, foreground=INK)
         s.configure("CardHeading.TLabel", background=SURFACE, font="BnelHeading")
         s.configure("RowLabel.TLabel", background=SURFACE, font="BnelLabel")
@@ -122,17 +122,17 @@ class Theme:
 
         button("Button", "button", "button-hover", "button-pressed", "button-disabled",
                "button-focus")
-        button("Accent", "accent", "accent-hover", "accent-pressed", "accent-disabled")
-        button("Tool", "tool", "tool-hover", "tool-pressed", "tool")
+        button("Accent", "accent", "accent-hover", "accent-pressed", "accent-disabled", "accent-pressed")
+        button("Tool", "tool", "tool-hover", "tool-pressed", "tool", "button-focus")
         for style, elem in (("TButton", "Button"), ("Accent.TButton", "Accent"),
                             ("Toolbutton", "Tool"), ("Day.Accent.TButton", "Accent")):
             s.layout(style, [(f"Bnel.{elem}.border", {"sticky": "nsew", "children": [
                 ("Button.padding", {"sticky": "nsew", "children": [
                     ("Button.label", {"sticky": "nsew"})]})]})])
-        s.configure("TButton", padding=(u(12), u(6)), anchor="center", foreground=INK,
+        s.configure("TButton", padding=(u(10), u(7)), anchor="center", foreground=INK,
                     background=PALE)
         s.configure("Card.TButton", background=SURFACE)
-        s.configure("Accent.TButton", padding=(u(14), u(6)), anchor="center",
+        s.configure("Accent.TButton", padding=(u(16), u(7)), anchor="center", font="BnelLabel",
                     foreground="#FFFFFF", background=PALE)
         s.map("Accent.TButton", foreground=[("disabled", DISABLED_TEXT)])
         s.configure("Toolbutton", padding=(u(6), u(3)), anchor="center", background=SURFACE)
@@ -140,6 +140,8 @@ class Theme:
                     foreground="#FFFFFF", background=SURFACE)   # selected calendar day
         s.configure("Icon.TButton", padding=(u(7), u(6)), background=SURFACE)
         s.configure("Footer.TButton", padding=(u(8), u(2)), background=PALE, font="BnelSmall")
+        s.configure("Small.TButton", padding=(u(9), u(4)), background=SURFACE,
+                    foreground=ACCENT, font="BnelSmall")
         s.configure("Chip.TButton", padding=(u(8), u(4)), background=SURFACE,
                     foreground=WARNING, font="BnelSmall")
 
@@ -164,7 +166,7 @@ class Theme:
                     bordercolor=SURFACE, lightcolor=SURFACE, darkcolor=SURFACE)
         s.map("TCombobox", fieldbackground=[("readonly", SURFACE)],
               selectbackground=[("readonly", SURFACE)], selectforeground=[("readonly", INK)],
-              background=[("readonly", SURFACE), ("active", "#F1F2F0")],
+              background=[("readonly", SURFACE), ("active", "#EAF4FC")],
               bordercolor=[("readonly", SURFACE)], lightcolor=[("readonly", SURFACE)],
               darkcolor=[("readonly", SURFACE)])
         self.root.option_add("*TCombobox*Listbox.background", SURFACE)
@@ -186,21 +188,22 @@ class Theme:
             ("Checkbutton.label", {"side": "left", "sticky": "nsew"})]})])
         s.configure("TCheckbutton", background=SURFACE, foreground=INK,
                     padding=(0, u(2), u(4), u(2)), space=u(7))
-        s.map("TCheckbutton", background=[("active", SURFACE)])
+        s.map("TCheckbutton", background=[("focus", SELECTION), ("active", "#F0F8FD")],
+              foreground=[("disabled", DISABLED_TEXT), ("focus", ACCENT)])
 
-        # table (Treeview) and scrollbar, as the Dicom Cleaner's metadata tables
+        # table (Treeview) and scrollbar
         s.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=INK,
                     rowheight=u(28), borderwidth=0, font="BnelBody")
         s.map("Treeview", background=[("selected", SELECTION)],
               foreground=[("selected", INK)])
         s.layout("Treeview", [("Treeview.treearea", {"sticky": "nsew"})])
-        s.configure("Treeview.Heading", background="#F7F7F6", foreground=INK,
+        s.configure("Treeview.Heading", background="#F5F8FB", foreground=INK,
                     font="BnelLabel", relief="flat", borderwidth=0, padding=(u(8), u(6)))
-        s.map("Treeview.Heading", background=[("active", "#F1F2F0")])
-        s.configure("Vertical.TScrollbar", troughcolor=SURFACE, background="#D6D9D4",
-                    bordercolor=SURFACE, lightcolor="#D6D9D4", darkcolor="#D6D9D4",
+        s.map("Treeview.Heading", background=[("active", "#EAF4FC")])
+        s.configure("Vertical.TScrollbar", troughcolor=SURFACE, background="#D3DFE8",
+                    bordercolor=SURFACE, lightcolor="#D3DFE8", darkcolor="#D3DFE8",
                     arrowcolor=MUTED, gripcount=0, arrowsize=u(12))
-        s.map("Vertical.TScrollbar", background=[("active", "#C2C6C0")])
+        s.map("Vertical.TScrollbar", background=[("active", "#9FAFBC")])
 
         # thin progress bar
         s.element_create("Bnel.Progress.trough", "image", img("trough"), border=u(2),
@@ -209,3 +212,39 @@ class Theme:
         s.layout("Horizontal.TProgressbar", [("Bnel.Progress.trough", {"sticky": "ew", "children": [
             ("Bnel.Progress.pbar", {"side": "left", "sticky": "nsew"})]})])
         s.configure("Horizontal.TProgressbar", thickness=u(5), background=PALE)
+
+    def _entry_menu(self):
+        """Give text fields a consistent edit menu, including in modal dialogs."""
+        def popup(event):
+            entry = event.widget
+            if entry.instate(["disabled"]):
+                return "break"
+            entry.focus_set()
+            editable = entry.instate(["!readonly"])
+            selected = entry.selection_present()
+            menu = tk.Menu(entry, tearoff=False)
+            for text, action, allow in (
+                ("Cut", "Cut", selected and editable),
+                ("Copy", "Copy", selected),
+                ("Paste", "Paste", editable),
+                ("Select all", "SelectAll", True),
+            ):
+                menu.add_command(label=text, state="normal" if allow else "disabled",
+                                 command=lambda a=action: entry.event_generate(f"<<{a}>>"))
+            if event.keysym == "F10":
+                x, y = entry.winfo_rootx(), entry.winfo_rooty() + entry.winfo_height()
+            else:
+                x, y = event.x_root, event.y_root
+            try:
+                menu.tk_popup(x, y)
+            finally:
+                # Tk on X11 returns before a command fires.
+                if sys.platform == "win32":
+                    menu.destroy()
+                else:
+                    menu.bind("<Unmap>", lambda e: menu.after_idle(menu.destroy))
+            return "break"
+
+        for event in ("<Button-2>" if sys.platform == "darwin" else "<Button-3>",
+                      "<Shift-F10>"):
+            self.root.bind_class("TEntry", event, popup)
